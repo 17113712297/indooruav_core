@@ -173,6 +173,7 @@ void IndooruavStateMachine::Handle_Return(Event event)
             state_ = State::Land;
             Action_NotifyUavVideoRecordingStop();
             ros::Duration(0.5).sleep(); // 等待 stopRecord ACK 回来再切模式
+            Action_NotifyUavCloseLight(); //降落完成后，关闭补光灯
             Action_NotifyUavSwitchPhotoMode();
             Action_Land();
             break;
