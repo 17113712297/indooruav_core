@@ -436,6 +436,7 @@ class ModeManager:
         )
         if err:
             return False, err
+        rospy.set_param("/indooruav_core/action/gimbal_angle_after_takeoff/pitch", pitch_val)
         return True, f"云台俯仰角已设置为: {pitch_val}°"
 
     def _handle_cruise_set_map(self, payload):
