@@ -1,6 +1,7 @@
 #ifndef STATE_MACHINE_H
 #define STATE_MACHINE_H
 
+#include <functional>
 #include <iostream>
 #include <string>
 
@@ -56,12 +57,16 @@ inline std::string ToString(Event event) {
 class IndooruavStateMachine {
 
 public:
-    IndooruavStateMachine() : state_(State::Await) {}
+    explicit IndooruavStateMachine(const std::function<void(State)>& on_transition = {})
+        : state_(State::Await), on_transition_(on_transition) {}
     void HandleEvent(Event event);
     State GetState() const { return state_; }
+    void SetCruiseHeaders(const ros::M_string& headers) { action_request_.SetCruiseHeaders(headers); }
 
 private:
     State state_;
+    std::function<void(State)> on_transition_;
+    void TransitionTo(State next);
     ActionRequester action_request_;
 
 private:
@@ -80,9 +85,9 @@ private:
     void Action_TakeOff();
     void Action_Cruise();
     void Action_DataCollection();
-    void Action_Paused();
-    void Action_Resume();
-    void Action_Return();
+    bool Action_Paused();
+    bool Action_Resume();
+    bool Action_Return();
     void Action_Land();
     void Action_Charge();
     void Action_NotifyHttpPostLandWorkflow();

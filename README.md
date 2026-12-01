@@ -15,6 +15,18 @@
 - 本包负责维护当前状态，并在状态变化后调用下一步动作服务。
 - 下游模块负责真正实现动作，例如自检、起飞、巡航、降落、充电。
 
+## 巡航子阶段观测
+
+Core 订阅 `/indooruav_controller/waypoint_tracker/cruise_stage`（`indooruav_msgs/CruiseStage`），将当前任务的有效报告发布到锁存话题 `/indooruav_core/state_machine/cruise_stage`（`std_msgs/String`）。值为 `ASCENT`、`ROOF_CRUISE`、`DESCENT` 或 `NONE`。原外层状态话题继续使用 `Cruise`。子阶段以 Tracker 的到点结果为准。
+
+报告必须匹配本次任务 ID，时间戳须处于当前这次 Cruise 进入时间之后，且未超过 2 秒有效期。报告超时、退出 Cruise、暂停、返航和任务结束时，观测值变为 `NONE`。暂停恢复和数据采集完成后，等待新鲜报告恢复显示。缺少合格边界标记的旧航线会保持 `NONE`。
+
+Core 在 `Await` 接受起飞命令时生成任务 UUID，然后进入原有自检流程。三段避障模式由 Avoidance 的启动配置管理。
+
+巡航启动、继续和数据采集临时停用沿用 Empty 服务，连接头携带任务 ID 和全关掩码 `000`。暂停和数据采集保留同一任务 ID，回到 `Await` 或进入正式降落时清除。自动暂停请求携带任务 ID，Core 收到 Tracker 的暂停确认后才发布 `Paused`。人工继续和返航使用现有接口。
+
+子阶段更新仅发布观测状态。现有录像在 TakeoffComplete 请求开始，在 CruiseComplete 或 ReturnComplete 请求停止后进入正式降落。DataCollectionStart 与 DataCollectionComplete 保留其独立录像动作，因此全任务录像是否连续仍取决于这些业务事件和设备执行结果。
+
 ## 核心流程
 
 当前实现包含 7 个状态：
@@ -373,3 +385,7 @@ indooruav_core/
 - 为非法事件补充日志或拒绝响应
 - 为动作调用失败增加回滚、重试或超时处理
 - 把 `std_srvs/Empty` 升级为带业务字段的自定义接口
+
+## 第六批模式快照
+
+Core使用waypoint的严格配置解析器，在新起飞任务冻结三阶段mode并随原mask传递。启用任务的Trigger预检须确认相同stage_modes；alloff仍不要求新预检服务。pause/resume保留run，DataCollection新run保留模式，新任务重读。未准备好真实策略/证据/受保护输出的生产任务仍拒绝。配置示例与迁移规则见indooruav_waypoint README，本批不修改原状态机业务或Android协议。

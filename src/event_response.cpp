@@ -1,11 +1,20 @@
 #include "indooruav_core/event_response.h"
 #include "indooruav_core/event.h"
 #include "indooruav_core/state_machine.h"
+#include <boost/uuid/random_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
+#include <cstdint>
 
-EventResponder::EventResponder() {
+namespace {
+constexpr uint64_t kStageTimeoutNs = 2000000000ULL;
+}
+
+EventResponder::EventResponder()
+    : state_machine_([this](State next) { OnStateTransition(next); }) {
     LoadParameters();
     InitializeServers();
     PublishState();  // Publish initial state (Await)
+    PublishCruiseStage("NONE");
 }
 
 EventResponder::~EventResponder() {
@@ -57,6 +66,12 @@ void EventResponder::LoadParameters() {
 void EventResponder::InitializeServers() {
     state_pub_ = nh_.advertise<std_msgs::String>(
         "/indooruav_core/state_machine/state", 1, true);
+    cruise_stage_pub_ = nh_.advertise<std_msgs::String>(
+        "/indooruav_core/state_machine/cruise_stage", 1, true);
+    cruise_stage_sub_ = nh_.subscribe("/indooruav_controller/waypoint_tracker/cruise_stage",
+                                      1, &EventResponder::OnCruiseStage, this);
+    cruise_stage_timer_ = nh_.createSteadyTimer(ros::WallDuration(0.1),
+        &EventResponder::ExpireCruiseStage, this, false, false);
 
     event_takeoff_command_server_ =
         nh_.advertiseService(event_takeoff_command_service_name_,
@@ -116,7 +131,9 @@ bool EventResponder::HandleTakeoffCommand(std_srvs::Empty::Request& request,
                                           std_srvs::Empty::Response& response) {
     (void)request;
     (void)response;
-    // TODO: implement takeoff command event handling.
+    if (state_machine_.GetState() == State::Await) {
+        BeginCruiseTask();
+    }
     state_machine_.HandleEvent(Event::TakeoffCommand);
     PublishState();
     return true;
@@ -142,11 +159,16 @@ bool EventResponder::HandleTakeoffComplete(std_srvs::Empty::Request& request,
     return true;
 }
 
-bool EventResponder::HandleCruiseComplete(std_srvs::Empty::Request& request,
-                                          std_srvs::Empty::Response& response) {
-    (void)request;
-    (void)response;
-    // TODO: implement cruise complete event handling.
+bool EventResponder::HandleCruiseComplete(
+    ros::ServiceEvent<std_srvs::Empty::Request, std_srvs::Empty::Response>& event) {
+    const auto& headers = event.getConnectionHeader();
+    const auto task = headers.find("indooruav_task_id");
+    if (task != headers.end() &&
+        (cruise_task_id_.empty() || task->second != cruise_task_id_ ||
+         state_machine_.GetState() != State::Cruise)) {
+        ROS_WARN("Cruise completion rejected: missing or superseded task.");
+        return false;
+    }
     state_machine_.HandleEvent(Event::CruiseComplete);
     PublishState();
     return true;
@@ -201,22 +223,28 @@ bool EventResponder::HandleCheckFailed(std_srvs::Empty::Request& request,
     return true;
 }
 
-bool EventResponder::HandlePause(std_srvs::Empty::Request& request,
-                                 std_srvs::Empty::Response& response) {
-    (void)request;
-    (void)response;
+bool EventResponder::HandlePause(
+    ros::ServiceEvent<std_srvs::Empty::Request, std_srvs::Empty::Response>& event) {
+    const auto& headers = event.getConnectionHeader();
+    const auto task = headers.find("indooruav_task_id");
+    const auto previous = state_machine_.GetState();
+    if (task != headers.end() &&
+        (task->second.empty() || task->second != cruise_task_id_ || previous != State::Cruise)) {
+        return false;
+    }
     state_machine_.HandleEvent(Event::PauseCommand);
     PublishState();
-    return true;
+    return previous != State::Cruise || state_machine_.GetState() == State::Paused;
 }
 
 bool EventResponder::HandleResume(std_srvs::Empty::Request& request,
                                   std_srvs::Empty::Response& response) {
     (void)request;
     (void)response;
+    const bool was_paused = state_machine_.GetState() == State::Paused;
     state_machine_.HandleEvent(Event::ResumeCommand);
     PublishState();
-    return true;
+    return !was_paused || state_machine_.GetState() == State::Cruise;
 }
 
 bool EventResponder::HandleReturn(std_srvs::Empty::Request& request,
@@ -225,7 +253,7 @@ bool EventResponder::HandleReturn(std_srvs::Empty::Request& request,
     (void)response;
     state_machine_.HandleEvent(Event::ReturnCommand);
     PublishState();
-    return true;
+    return state_machine_.GetState() == State::Return;
 }
 
 bool EventResponder::HandleReturnComplete(std_srvs::Empty::Request& request,
@@ -241,4 +269,71 @@ void EventResponder::PublishState() {
     std_msgs::String msg;
     msg.data = ToString(state_machine_.GetState());
     state_pub_.publish(msg);
+}
+
+void EventResponder::BeginCruiseTask() {
+    cruise_task_id_ = boost::uuids::to_string(boost::uuids::random_generator()());
+    // The legacy Tracker service header requires a three-stage mask alongside the task ID.
+    state_machine_.SetCruiseHeaders({{"indooruav_task_id", cruise_task_id_},
+                                    {"indooruav_avoidance_mask", "000"}});
+}
+
+void EventResponder::OnStateTransition(State state) {
+    if (state == State::Cruise) {
+        // A queued report from before a resume must not restore the old display.
+        cruise_entered_at_ = ros::Time::now();
+        last_stage_stamp_ = ros::Time();
+        return;
+    }
+    PublishCruiseStage("NONE");
+    if (state == State::Await || state == State::Land) {
+        cruise_task_id_.clear();
+        state_machine_.SetCruiseHeaders({});
+    }
+}
+
+void EventResponder::OnCruiseStage(const indooruav_msgs::CruiseStage::ConstPtr& report) {
+    if (state_machine_.GetState() != State::Cruise || cruise_task_id_.empty() ||
+        report->task_id != cruise_task_id_) {
+        return;
+    }
+    const auto& stamp = report->header.stamp;
+    const auto now = ros::Time::now();
+    if (stamp.isZero() || stamp <= cruise_entered_at_ || stamp < last_stage_stamp_ || stamp > now) {
+        return;
+    }
+    const uint64_t age_ns = now.toNSec() - stamp.toNSec();
+    if (age_ns >= kStageTimeoutNs) {
+        return;
+    }
+    const auto& stage = report->stage;
+    if (stage != "ASCENT" && stage != "ROOF_CRUISE" && stage != "DESCENT" && stage != "NONE") {
+        return;
+    }
+    last_stage_stamp_ = stamp;
+    ros::WallDuration remaining;
+    remaining.fromNSec(kStageTimeoutNs - age_ns);
+    stage_deadline_ = ros::SteadyTime::now() + remaining;
+    PublishCruiseStage(stage);
+}
+
+void EventResponder::ExpireCruiseStage(const ros::SteadyTimerEvent&) {
+    if (ros::SteadyTime::now() >= stage_deadline_) {
+        PublishCruiseStage("NONE");
+    }
+}
+
+void EventResponder::PublishCruiseStage(const std::string& stage) {
+    if (stage == cruise_stage_) {
+        return;
+    }
+    cruise_stage_ = stage;
+    std_msgs::String msg;
+    msg.data = stage;
+    cruise_stage_pub_.publish(msg);
+    if (stage == "NONE") {
+        cruise_stage_timer_.stop();
+    } else {
+        cruise_stage_timer_.start();
+    }
 }

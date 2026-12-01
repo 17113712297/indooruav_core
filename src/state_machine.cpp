@@ -1,5 +1,14 @@
 #include "indooruav_core/state_machine.h"
 
+#include <ros/ros.h>
+
+void IndooruavStateMachine::TransitionTo(State next) {
+    state_ = next;
+    if (on_transition_) {
+        on_transition_(next);
+    }
+}
+
 void  IndooruavStateMachine::HandleEvent(Event event) 
 {
     std::cout << "\n[Event] " << ToString(event) << ", [Current State] " << ToString(this->state_) << "\n";
@@ -41,7 +50,7 @@ void IndooruavStateMachine::Handle_Await(Event event)
 {
     switch (event) {
         case Event::TakeoffCommand:
-            state_ = State::CheckBeforeTakeOff;
+            TransitionTo(State::CheckBeforeTakeOff);
             Action_CheckBeforeTakeOff();
             break;
         default:
@@ -53,11 +62,11 @@ void IndooruavStateMachine::Handle_CheckBeforeTakeOff(Event event)
 {
     switch (event) {
         case Event::CheckPassed:
-            state_ = State::TakeOff;
+            TransitionTo(State::TakeOff);
             Action_TakeOff();
             break;
         case Event::CheckFailed:
-            state_ = State::Await;
+            TransitionTo(State::Await);
             Action_Await();
             break;
         default:
@@ -69,7 +78,7 @@ void IndooruavStateMachine::Handle_TakeOff(Event event)
 {
     switch (event) {
         case Event::TakeoffComplete:
-            state_ = State::Cruise;
+            TransitionTo(State::Cruise);
             Action_NotifyUavOpenLight();
             Action_NotifyUavSwitchVideoMode();
             Action_NotifyUavVideoRecordingStart();
@@ -86,8 +95,7 @@ void IndooruavStateMachine::Handle_Cruise(Event event)
     switch (event) {
         case Event::PauseCommand:
             // 暂停：只冻结追踪器（悬停 + 保留航点索引），不改变录像/云台状态
-            state_ = State::Paused;
-            Action_Paused();
+            if (Action_Paused()) TransitionTo(State::Paused);
             break;
         case Event::ReturnCommand:
             // 飞行中不允许直接返航：必须"先暂停、再返航"，
@@ -95,14 +103,13 @@ void IndooruavStateMachine::Handle_Cruise(Event event)
             std::cout << "[Reject] ReturnCommand in Cruise: 必须先暂停再返航\n";
             break;
         case Event::DataCollectionStart:
-            state_ = State::DataCollection;
+            TransitionTo(State::DataCollection);
             Action_NotifyWaypointTrackerDisable(); //如果是脱离Cruise状态的事件（除Land事件以外），进行此处理：通知失能waypoint_tracker
             Action_NotifyUavVideoRecordingStart(); //进入数据采集状态后，开始录像
             Action_DataCollection();
             break;
         case Event::CruiseComplete:
-            state_ = State::Land;
-            
+            TransitionTo(State::Land);
             Action_NotifyUavVideoRecordingStop();
             Action_NotifyUavCloseLight();
             ros::Duration(0.5).sleep(); // 等待 stopRecord ACK 回来再切模式
@@ -120,7 +127,7 @@ void IndooruavStateMachine::Handle_DataCollection(Event event)
 {
     switch (event) {
         case Event::DataCollectionComplete:
-            state_ = State::Cruise;
+            TransitionTo(State::Cruise);
             Action_NotifyUavCloseLight(); //降落完成后，关闭补光灯
             Action_NotifyUavVideoRecordingStop(); //离开数据采集状态后，停止录像
 
@@ -144,13 +151,13 @@ void IndooruavStateMachine::Handle_Paused(Event event)
     switch (event) {
         case Event::ResumeCommand:
             // 继续：tracker 从暂停时保留的 current_index_ 接着飞
-            state_ = State::Cruise;
-            Action_Resume();
+            // A rejected/pending tracker request must remain Paused and must
+            // not publish Cruise or tell the App that motion resumed.
+            if (Action_Resume()) TransitionTo(State::Cruise);
             break;
         case Event::ReturnCommand:
             // 返航：tracker 反向遍历航点回到第一个航点，到达后发 ReturnComplete
-            state_ = State::Return;
-            Action_Return();
+            if (Action_Return()) TransitionTo(State::Return);
             break;
         case Event::PauseCommand:
             // 幂等：重复暂停不改变状态
@@ -170,7 +177,7 @@ void IndooruavStateMachine::Handle_Return(Event event)
 {
     switch (event) {
         case Event::ReturnComplete:
-            state_ = State::Land;
+            TransitionTo(State::Land);
             Action_NotifyUavVideoRecordingStop();
             ros::Duration(0.5).sleep(); // 等待 stopRecord ACK 回来再切模式
             Action_NotifyUavCloseLight(); //降落完成后，关闭补光灯
@@ -196,7 +203,7 @@ void IndooruavStateMachine::Handle_Land(Event event)
 {
     switch (event) {
         case Event::LandComplete:
-            state_ = State::Await;
+            TransitionTo(State::Await);
             
             // 这里在“降落完成并切入 Charge”时触发前端回传流程。
             // 该流程由 http 功能包异步执行，不阻塞状态机继续执行后续动作。
@@ -212,7 +219,7 @@ void IndooruavStateMachine::Handle_Charge(Event event)
 {
     switch (event) {
         case Event::ChargeComplete:
-            state_ = State::Await;
+            TransitionTo(State::Await);
             Action_Await();
             break;
         default:
@@ -245,19 +252,19 @@ void IndooruavStateMachine::Action_DataCollection()
     action_request_.Call_Action_DataCollection();
 }
 
-void IndooruavStateMachine::Action_Paused()
+bool IndooruavStateMachine::Action_Paused()
 {
-    action_request_.Call_Action_PauseWaypointTracker();
+    return action_request_.Call_Action_PauseWaypointTracker();
 }
 
-void IndooruavStateMachine::Action_Resume()
+bool IndooruavStateMachine::Action_Resume()
 {
-    action_request_.Call_Action_ResumeWaypointTracker();
+    return action_request_.Call_Action_ResumeWaypointTracker();
 }
 
-void IndooruavStateMachine::Action_Return()
+bool IndooruavStateMachine::Action_Return()
 {
-    action_request_.Call_Action_ReturnWaypointTracker();
+    return action_request_.Call_Action_ReturnWaypointTracker();
 }
 
 void IndooruavStateMachine::Action_Land()

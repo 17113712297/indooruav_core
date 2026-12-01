@@ -10,6 +10,7 @@ class ActionRequester {
 public:
     ActionRequester();
     ~ActionRequester();
+    void SetCruiseHeaders(const ros::M_string& headers);
     
     // 切入状态后可以调用这些action
     bool Call_Action_Await();

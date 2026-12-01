@@ -95,8 +95,7 @@ void ActionRequester::InitializeClients() {
         nh_.serviceClient<std_srvs::Empty>(action_check_before_takeoff_service_name_);
     action_takeoff_client_ =
         nh_.serviceClient<std_srvs::Empty>(action_takeoff_service_name_);
-    action_cruise_client_ =
-        nh_.serviceClient<std_srvs::Empty>(action_cruise_service_name_);
+    SetCruiseHeaders({});
     action_land_client_ =
         nh_.serviceClient<std_srvs::Empty>(action_land_service_name_);
     action_charge_client_ =
@@ -105,12 +104,8 @@ void ActionRequester::InitializeClients() {
         nh_.serviceClient<std_srvs::Empty>(action_data_collection_service_name_);
     action_notify_http_post_land_workflow_client_ =
         nh_.serviceClient<std_srvs::Empty>(action_notify_http_post_land_workflow_service_name_);
-    action_notify_waypoint_tracker_disable_client_ =
-        nh_.serviceClient<std_srvs::Empty>(action_notify_waypoint_tracker_disable_service_name_);
     action_pause_waypoint_tracker_client_ =
         nh_.serviceClient<std_srvs::Empty>(action_pause_waypoint_tracker_service_name_);
-    action_resume_waypoint_tracker_client_ =
-        nh_.serviceClient<std_srvs::Empty>(action_resume_waypoint_tracker_service_name_);
     action_return_waypoint_tracker_client_ =
         nh_.serviceClient<std_srvs::Empty>(action_return_waypoint_tracker_service_name_);
     action_notify_uav_open_light_client_ =
@@ -127,6 +122,17 @@ void ActionRequester::InitializeClients() {
         nh_.serviceClient<std_srvs::Empty>(action_notify_uav_switch_photo_mode_service_name_);
     action_set_gimbal_angle_client_ =
         nh_.serviceClient<indooruav_msgs::GimbalAngle>(action_set_gimbal_angle_service_name_);
+}
+
+void ActionRequester::SetCruiseHeaders(const ros::M_string& headers) {
+    // Preserve the Empty service contract, including when the tracker is older.
+    action_cruise_client_ = nh_.serviceClient<std_srvs::Empty>(
+        action_cruise_service_name_, false, headers);
+    // Data collection stops movement temporarily within the same Core task.
+    action_notify_waypoint_tracker_disable_client_ = nh_.serviceClient<std_srvs::Empty>(
+        action_notify_waypoint_tracker_disable_service_name_, false, headers);
+    action_resume_waypoint_tracker_client_ = nh_.serviceClient<std_srvs::Empty>(
+        action_resume_waypoint_tracker_service_name_, false, headers);
 }
 
 bool ActionRequester::Call_Action_Await() {
