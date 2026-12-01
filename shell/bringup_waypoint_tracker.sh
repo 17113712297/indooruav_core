@@ -15,7 +15,7 @@ mkdir -p "$LOG_DIR"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 LOG_FILE="$LOG_DIR/waypoint_tracker_node_${TIMESTAMP}.log"
 
-source "$WS_SRC/../devel/setup.bash"
+source "$WS_SRC/../devel/setup.bash" --extend || exit $?
 
 echo "=============================================="
 echo "  waypoint_tracker_node 启动"
@@ -25,7 +25,9 @@ echo "=============================================="
 # 用 script 创建伪终端，roslaunch 以为连的是真终端，日志完整输出
 # -q  静默，不打印 "Script started/done"
 # -c  执行命令
-script -q -c "roslaunch indooruav_waypoint bringup_waypoint_tracker.launch" "$LOG_FILE"
+printf -v LAUNCH_COMMAND '%q ' roslaunch indooruav_waypoint bringup_waypoint_tracker.launch "$@"
+script -q -e -c "$LAUNCH_COMMAND" "$LOG_FILE"
+launch_status=$?
 
 # 清除 ANSI 转义码（颜色、加粗、窗口标题等）
 sed -i -E \
@@ -34,3 +36,4 @@ sed -i -E \
     "$LOG_FILE"
 
 echo "日志已保存: $LOG_FILE"
+exit "$launch_status"
