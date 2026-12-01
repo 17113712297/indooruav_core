@@ -19,8 +19,12 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
+import threading
 import time
 import traceback
+from pathlib import Path
+from stat import S_IMODE
 
 import rospy
 from indooruav_msgs.srv import ModeCommand, ModeCommandResponse
@@ -61,11 +65,41 @@ except Exception:
     HTTP_SERVER_YAML = os.path.join(WORKSPACE, "src", "indooruav_http", "config", "http_server.yaml")
 
 
+AVOIDANCE_MODE_KEY = "forward_pause_modes"
+AVOIDANCE_STAGES = ("climb", "roof_cruise", "descend")
+AVOIDANCE_MODES = ("off", "hover_only", "stage_avoidance")
+
+
+def _replace_avoidance_modes(contents, modes, yaml):
+    root = yaml.compose(contents, Loader=yaml.SafeLoader)
+    blocks = [] if root is None else [value for key, value in root.value
+                                      if key.value == AVOIDANCE_MODE_KEY]
+    if not blocks:
+        newline = "\r\n" if "\r\n" in contents else "\n"
+        entries = [f'{AVOIDANCE_MODE_KEY}:']
+        entries.extend(f'  {stage}: "{mode}"' for stage, mode in modes.items())
+        separator = '' if not contents or contents.endswith(('\n', '\r')) else newline
+        return contents + separator + newline.join(entries) + newline
+    if len(blocks) != 1:
+        raise ValueError(f"配置中有多个 {AVOIDANCE_MODE_KEY}")
+    entries = blocks[0].value
+    if len(entries) != len(AVOIDANCE_STAGES):
+        raise ValueError(f"{AVOIDANCE_MODE_KEY} 需要三个阶段")
+    replacements = [
+        (value.start_mark.index, value.end_mark.index, f'"{modes[key.value]}"')
+        for key, value in entries
+    ]
+    for start, end, value in sorted(replacements, reverse=True):
+        contents = contents[:start] + value + contents[end:]
+    return contents
+
+
 class ModeManager:
     def __init__(self):
         # Track launched processes: {launch_key: Popen}
         self.processes = {}
         self._env_cache = None
+        self._avoidance_modes_lock = threading.Lock()
 
         # Service server
         self.service = rospy.Service(
@@ -517,6 +551,58 @@ class ModeManager:
             rospy.logerr("[ModeManager] cruise_start HTTP failed: %s", e)
             return False, f"HTTP 请求失败: {e}"
 
+    def _handle_avoidance_modes(self, payload):
+        """Read or update the three next-patrol modes in one request."""
+        import yaml
+
+        try:
+            if payload and not re.fullmatch(r"[012]{2}[01]", payload):
+                raise ValueError("避障模式必须为爬升、车顶巡检、下降各一位，下降只接受 0 或 1")
+            try:
+                package = _rospack.get_path("indooruav_avoidance")
+            except Exception as error:
+                raise ValueError("无法找到避障功能包") from error
+            path = (Path(package) / "config/spatial_observation.yaml").resolve(strict=True)
+            with self._avoidance_modes_lock:
+                contents = path.read_bytes().decode("utf-8")
+                config = yaml.safe_load(contents)
+                if config is None:
+                    config = {}
+                if not isinstance(config, dict):
+                    raise ValueError("避障配置需要一个 YAML 映射")
+                current = config.get(AVOIDANCE_MODE_KEY, dict.fromkeys(AVOIDANCE_STAGES, "off"))
+                if not isinstance(current, dict) or current.keys() != set(AVOIDANCE_STAGES):
+                    raise ValueError(f"{AVOIDANCE_MODE_KEY} 需要三个阶段")
+                code = ''.join(str(AVOIDANCE_MODES.index(current[stage])) for stage in AVOIDANCE_STAGES)
+                if code[2] == "2":
+                    raise ValueError("下降阶段不支持绕行")
+                if not payload:
+                    return True, f"avoidance_modes={code}"
+
+                modes = dict(zip(AVOIDANCE_STAGES, (AVOIDANCE_MODES[int(mode)] for mode in payload)))
+                if modes != current or AVOIDANCE_MODE_KEY not in config:
+                    updated = _replace_avoidance_modes(contents, modes, yaml)
+                    config[AVOIDANCE_MODE_KEY] = modes
+                    if yaml.safe_load(updated) != config:
+                        raise ValueError("无法单独更新避障模式")
+                    mode = S_IMODE(path.stat().st_mode)
+                    temp_path = None
+                    try:
+                        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+                            temp_path = Path(temporary.name)
+                            os.fchmod(temporary.fileno(), mode)
+                            temporary.write(updated.encode("utf-8"))
+                            temporary.flush()
+                            os.fsync(temporary.fileno())
+                        os.replace(temp_path, path)
+                    finally:
+                        if temp_path is not None:
+                            temp_path.unlink(missing_ok=True)
+                return True, f"avoidance_modes={payload}"
+        except (KeyError, OSError, TypeError, ValueError, yaml.YAMLError) as error:
+            rospy.logerr("[ModeManager] avoidance_modes: %s", error)
+            return False, "avoidance_modes=error"
+
     # ── 设置模式 handlers ─────────────────────────────────────
     def _handle_settings_update(self, payload):
         """
@@ -643,6 +729,7 @@ class ModeManager:
             "cruise_set_wp": self._handle_cruise_set_wp,
             "cruise_select_wp": self._handle_cruise_select_wp,
             "cruise_start": self._handle_cruise_start,
+            "avoidance_modes": self._handle_avoidance_modes,
             # 设置模式
             "settings_update": self._handle_settings_update,
             "settings_get": self._handle_settings_get,
