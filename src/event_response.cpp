@@ -4,6 +4,8 @@
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <cstdint>
+#include <cmath>
+#include <map>
 
 namespace {
 constexpr uint64_t kStageTimeoutNs = 2000000000ULL;
@@ -72,6 +74,11 @@ void EventResponder::InitializeServers() {
                                       1, &EventResponder::OnCruiseStage, this);
     cruise_stage_timer_ = nh_.createSteadyTimer(ros::WallDuration(0.1),
         &EventResponder::ExpireCruiseStage, this, false, false);
+
+    forward_health_sub_ = nh_.subscribe("/indooruav/avoidance/forward_pause/status",
+                                        5, &EventResponder::OnForwardHealth, this);
+    forward_health_timer_ = nh_.createSteadyTimer(ros::WallDuration(.05),
+        &EventResponder::MonitorForwardHealth, this);
 
     event_takeoff_command_server_ =
         nh_.advertiseService(event_takeoff_command_service_name_,
@@ -272,6 +279,7 @@ void EventResponder::PublishState() {
 }
 
 void EventResponder::BeginCruiseTask() {
+    LoadForwardFaultMonitor();
     cruise_task_id_ = boost::uuids::to_string(boost::uuids::random_generator()());
     // The legacy Tracker service header requires a three-stage mask alongside the task ID.
     state_machine_.SetCruiseHeaders({{"indooruav_task_id", cruise_task_id_},
@@ -279,6 +287,7 @@ void EventResponder::BeginCruiseTask() {
 }
 
 void EventResponder::OnStateTransition(State state) {
+    forward_monitor_stage_.clear();
     if (state == State::Cruise) {
         // A queued report from before a resume must not restore the old display.
         cruise_entered_at_ = ros::Time::now();
@@ -315,6 +324,7 @@ void EventResponder::OnCruiseStage(const indooruav_msgs::CruiseStage::ConstPtr& 
     remaining.fromNSec(kStageTimeoutNs - age_ns);
     stage_deadline_ = ros::SteadyTime::now() + remaining;
     PublishCruiseStage(stage);
+    ObserveForwardStage(*report);
 }
 
 void EventResponder::ExpireCruiseStage(const ros::SteadyTimerEvent&) {
@@ -336,4 +346,100 @@ void EventResponder::PublishCruiseStage(const std::string& stage) {
     } else {
         cruise_stage_timer_.start();
     }
+}
+
+// This monitor uses the existing pause event/action on Core's own callback
+// queue. It never calls a Core service from a Core callback or issues motion.
+void EventResponder::LoadForwardFaultMonitor() {
+    forward_monitor_stage_.clear();
+    forward_hover_stages_.fill(false);
+    nh_.param("/indooruav_waypoint/waypoint_tracker/forward_fault_monitor_enabled",
+              forward_fault_monitor_enabled_, false);
+    if (!forward_fault_monitor_enabled_) return;
+    const std::string prefix = "/forward_obstacle_pause/";
+    const std::array<std::string, 3> stages{{"climb", "roof_cruise", "descend"}};
+    for (std::size_t i = 0; i < stages.size(); ++i) {
+        std::string mode;
+        nh_.param<std::string>(prefix + "forward_pause_modes/" + stages[i], mode, "off");
+        forward_hover_stages_[i] = mode == "hover_only";
+    }
+    nh_.param(prefix + "max_source_age_s", forward_source_timeout_, .5);
+    nh_.param(prefix + "heartbeat_timeout_s", forward_heartbeat_timeout_, .75);
+    if (!std::isfinite(forward_source_timeout_) || forward_source_timeout_ <= 0 ||
+        !std::isfinite(forward_heartbeat_timeout_) || forward_heartbeat_timeout_ <= 0) {
+        forward_fault_monitor_enabled_ = false; // Invalid config remains a launch/startup failure.
+        ROS_ERROR("Forward fault monitor unavailable: invalid detector freshness configuration.");
+    }
+}
+
+void EventResponder::ObserveForwardStage(const indooruav_msgs::CruiseStage& report) {
+    const std::array<std::string, 3> stages{{"ASCENT", "ROOF_CRUISE", "DESCENT"}};
+    bool hover = false;
+    for (std::size_t i = 0; i < stages.size(); ++i) {
+        if (report.stage == stages[i]) hover = forward_hover_stages_[i];
+    }
+    // This detector only owns legacy forward hover_only. Protected avoidance
+    // and temporary routes keep their original owners and fault behavior.
+    if (!forward_fault_monitor_enabled_ || !hover || report.avoidance_enabled ||
+        report.avoidance_mode != "off") {
+        forward_monitor_stage_.clear();
+        return;
+    }
+    if (forward_monitor_stage_ == report.stage) return;
+    forward_monitor_stage_ = report.stage;
+    forward_stage_started_ = report.header.stamp;
+    forward_status_stamp_ = ros::Time();
+    const auto now = ros::SteadyTime::now();
+    // A fresh scan/TF pair can arrive after the stage report. Grant only the
+    // existing sample/heartbeat tolerances, including after a human resume.
+    forward_pause_retry_at_ = now;
+    forward_observation_deadline_ = now + ros::WallDuration(forward_source_timeout_);
+    forward_heartbeat_deadline_ = now + ros::WallDuration(forward_heartbeat_timeout_);
+}
+
+void EventResponder::OnForwardHealth(const diagnostic_msgs::DiagnosticArray::ConstPtr& report) {
+    if (state_machine_.GetState() != State::Cruise || forward_monitor_stage_.empty()) return;
+    const auto now = ros::Time::now();
+    if (report->header.stamp.isZero() || report->header.stamp <= forward_status_stamp_ ||
+        report->header.stamp > now || (now - report->header.stamp).toSec() >= forward_heartbeat_timeout_) return;
+    const diagnostic_msgs::DiagnosticStatus* status = nullptr;
+    for (const auto& candidate : report->status) {
+        if (candidate.name != "indooruav_avoidance/forward_pause") continue;
+        if (status) return;
+        status = &candidate;
+    }
+    if (!status || status->hardware_id != "/forward_obstacle_pause") return;
+    std::map<std::string, std::string> fields;
+    for (const auto& value : status->values) {
+        if (!fields.emplace(value.key, value.value).second) return;
+    }
+    if (fields["task_id"] != cruise_task_id_ || fields["stage"] != forward_monitor_stage_) return;
+    forward_status_stamp_ = report->header.stamp;
+    const auto steady = ros::SteadyTime::now();
+    forward_heartbeat_deadline_ = steady + ros::WallDuration(
+        forward_heartbeat_timeout_ - (now - report->header.stamp).toSec());
+    if (fields["observation_valid"] != "true") return;
+    const auto& text = fields["source_stamp_ns"];
+    if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) return;
+    try {
+        ros::Time source;
+        source.fromNSec(std::stoull(text));
+        if (source < forward_stage_started_ || source > now) return;
+        const double remaining = forward_source_timeout_ - (now - source).toSec();
+        if (remaining > 0) forward_observation_deadline_ = steady + ros::WallDuration(remaining);
+    } catch (const std::exception&) {
+        // An invalid field cannot refresh the previous scan's original expiry.
+    }
+}
+
+void EventResponder::MonitorForwardHealth(const ros::SteadyTimerEvent&) {
+    const auto now = ros::SteadyTime::now();
+    if (state_machine_.GetState() != State::Cruise || forward_monitor_stage_.empty() ||
+        cruise_stage_ != forward_monitor_stage_ || now >= stage_deadline_) return;
+    if (now < forward_observation_deadline_ && now < forward_heartbeat_deadline_) return;
+    if (now < forward_pause_retry_at_) return;
+    forward_pause_retry_at_ = now + ros::WallDuration(.2);
+    ROS_ERROR_THROTTLE(1.0, "Forward hover_only observation unavailable; requesting original Core pause.");
+    state_machine_.HandleEvent(Event::PauseCommand);
+    PublishState();
 }

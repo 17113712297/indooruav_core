@@ -1,7 +1,9 @@
 #ifndef EVENT_RESPONSE_H
 #define EVENT_RESPONSE_H
 
+#include <array>
 #include <cstdint>
+#include <diagnostic_msgs/DiagnosticArray.h>
 #include <string>
 #include <ros/ros.h>
 #include <std_msgs/String.h>
@@ -23,6 +25,10 @@ private:
     void OnCruiseStage(const indooruav_msgs::CruiseStage::ConstPtr& report);
     void ExpireCruiseStage(const ros::SteadyTimerEvent&);
     void PublishCruiseStage(const std::string& stage);
+    void LoadForwardFaultMonitor();
+    void OnForwardHealth(const diagnostic_msgs::DiagnosticArray::ConstPtr& report);
+    void MonitorForwardHealth(const ros::SteadyTimerEvent&);
+    void ObserveForwardStage(const indooruav_msgs::CruiseStage& report);
     
     bool HandleTakeoffCommand(std_srvs::Empty::Request& request, std_srvs::Empty::Response& response);
     bool HandleCheckPassed(std_srvs::Empty::Request& request, std_srvs::Empty::Response& response);
@@ -69,6 +75,15 @@ private:
     ros::Time cruise_entered_at_;
     ros::Time last_stage_stamp_;
     ros::SteadyTime stage_deadline_;
+    // Fixed at task creation from this Tracker launch; never changes mid-flight.
+    bool forward_fault_monitor_enabled_ = false;
+    std::array<bool, 3> forward_hover_stages_{{false, false, false}};
+    double forward_source_timeout_ = .5, forward_heartbeat_timeout_ = .75;
+    std::string forward_monitor_stage_;
+    ros::Time forward_stage_started_, forward_status_stamp_;
+    ros::SteadyTime forward_observation_deadline_, forward_heartbeat_deadline_, forward_pause_retry_at_;
+    ros::Subscriber forward_health_sub_;
+    ros::SteadyTimer forward_health_timer_;
     ros::ServiceServer event_takeoff_command_server_;
     ros::ServiceServer event_check_passed_server_;
     ros::ServiceServer event_takeoff_complete_server_;
