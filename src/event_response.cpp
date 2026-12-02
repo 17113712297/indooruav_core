@@ -9,6 +9,13 @@
 
 namespace {
 constexpr uint64_t kStageTimeoutNs = 2000000000ULL;
+
+bool IsTracking(State state) {
+    return state == State::Cruise || state == State::Return;
+}
+const char* RouteDirection(State state) {
+    return state == State::Return ? "return" : "forward";
+}
 }
 
 EventResponder::EventResponder()
@@ -234,14 +241,20 @@ bool EventResponder::HandlePause(
     ros::ServiceEvent<std_srvs::Empty::Request, std_srvs::Empty::Response>& event) {
     const auto& headers = event.getConnectionHeader();
     const auto task = headers.find("indooruav_task_id");
+    const auto direction = headers.find("indooruav_route_direction");
     const auto previous = state_machine_.GetState();
     if (task != headers.end() &&
-        (task->second.empty() || task->second != cruise_task_id_ || previous != State::Cruise)) {
+        (task->second.empty() || task->second != cruise_task_id_ || !IsTracking(previous) ||
+         (direction == headers.end() ? previous == State::Return :
+                                      direction->second != RouteDirection(previous)))) {
         return false;
     }
+    // Legacy operator pause is still a Cruise command. In Return, only the
+    // matched detector request (or the internal health timer) can pause.
+    if (previous == State::Return && task == headers.end()) return false;
     state_machine_.HandleEvent(Event::PauseCommand);
     PublishState();
-    return previous != State::Cruise || state_machine_.GetState() == State::Paused;
+    return !IsTracking(previous) || state_machine_.GetState() == State::Paused;
 }
 
 bool EventResponder::HandleResume(std_srvs::Empty::Request& request,
@@ -288,8 +301,8 @@ void EventResponder::BeginCruiseTask() {
 
 void EventResponder::OnStateTransition(State state) {
     forward_monitor_stage_.clear();
-    if (state == State::Cruise) {
-        // A queued report from before a resume must not restore the old display.
+    if (IsTracking(state)) {
+        // Stage reports must be produced after this direction starts or resumes.
         cruise_entered_at_ = ros::Time::now();
         last_stage_stamp_ = ros::Time();
         return;
@@ -302,7 +315,7 @@ void EventResponder::OnStateTransition(State state) {
 }
 
 void EventResponder::OnCruiseStage(const indooruav_msgs::CruiseStage::ConstPtr& report) {
-    if (state_machine_.GetState() != State::Cruise || cruise_task_id_.empty() ||
+    if (!IsTracking(state_machine_.GetState()) || cruise_task_id_.empty() ||
         report->task_id != cruise_task_id_) {
         return;
     }
@@ -378,8 +391,8 @@ void EventResponder::ObserveForwardStage(const indooruav_msgs::CruiseStage& repo
     for (std::size_t i = 0; i < stages.size(); ++i) {
         if (report.stage == stages[i]) hover = forward_hover_stages_[i];
     }
-    // This detector only owns legacy forward hover_only. Protected avoidance
-    // and temporary routes keep their original owners and fault behavior.
+    // The hover detector owns the legacy route in either direction.
+    // Protected avoidance and temporary routes retain their own fault behavior.
     if (!forward_fault_monitor_enabled_ || !hover || report.avoidance_enabled ||
         report.avoidance_mode != "off") {
         forward_monitor_stage_.clear();
@@ -398,7 +411,8 @@ void EventResponder::ObserveForwardStage(const indooruav_msgs::CruiseStage& repo
 }
 
 void EventResponder::OnForwardHealth(const diagnostic_msgs::DiagnosticArray::ConstPtr& report) {
-    if (state_machine_.GetState() != State::Cruise || forward_monitor_stage_.empty()) return;
+    const auto state = state_machine_.GetState();
+    if (!IsTracking(state) || forward_monitor_stage_.empty()) return;
     const auto now = ros::Time::now();
     if (report->header.stamp.isZero() || report->header.stamp <= forward_status_stamp_ ||
         report->header.stamp > now || (now - report->header.stamp).toSec() >= forward_heartbeat_timeout_) return;
@@ -413,7 +427,10 @@ void EventResponder::OnForwardHealth(const diagnostic_msgs::DiagnosticArray::Con
     for (const auto& value : status->values) {
         if (!fields.emplace(value.key, value.value).second) return;
     }
-    if (fields["task_id"] != cruise_task_id_ || fields["stage"] != forward_monitor_stage_) return;
+    const auto direction = fields.find("direction");
+    if (fields["task_id"] != cruise_task_id_ || fields["stage"] != forward_monitor_stage_ ||
+        (direction == fields.end() ? state == State::Return :
+                                     direction->second != RouteDirection(state))) return;
     forward_status_stamp_ = report->header.stamp;
     const auto steady = ros::SteadyTime::now();
     forward_heartbeat_deadline_ = steady + ros::WallDuration(
@@ -434,12 +451,14 @@ void EventResponder::OnForwardHealth(const diagnostic_msgs::DiagnosticArray::Con
 
 void EventResponder::MonitorForwardHealth(const ros::SteadyTimerEvent&) {
     const auto now = ros::SteadyTime::now();
-    if (state_machine_.GetState() != State::Cruise || forward_monitor_stage_.empty() ||
-        cruise_stage_ != forward_monitor_stage_ || now >= stage_deadline_) return;
-    if (now < forward_observation_deadline_ && now < forward_heartbeat_deadline_) return;
+    const auto state = state_machine_.GetState();
+    if (!IsTracking(state) || forward_monitor_stage_.empty()) return;
+    const bool stage_current = cruise_stage_ == forward_monitor_stage_ && now < stage_deadline_;
+    if (state == State::Cruise && !stage_current) return;
+    if (stage_current && now < forward_observation_deadline_ && now < forward_heartbeat_deadline_) return;
     if (now < forward_pause_retry_at_) return;
     forward_pause_retry_at_ = now + ros::WallDuration(.2);
-    ROS_ERROR_THROTTLE(1.0, "Forward hover_only observation unavailable; requesting original Core pause.");
+    ROS_ERROR_THROTTLE(1.0, "Route hover_only observation unavailable; requesting Core pause.");
     state_machine_.HandleEvent(Event::PauseCommand);
     PublishState();
 }

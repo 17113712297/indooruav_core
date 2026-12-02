@@ -95,7 +95,10 @@ void IndooruavStateMachine::Handle_Cruise(Event event)
     switch (event) {
         case Event::PauseCommand:
             // 暂停：只冻结追踪器（悬停 + 保留航点索引），不改变录像/云台状态
-            if (Action_Paused()) TransitionTo(State::Paused);
+            if (Action_Paused()) {
+                paused_from_return_ = false;
+                TransitionTo(State::Paused);
+            }
             break;
         case Event::ReturnCommand:
             // 飞行中不允许直接返航：必须"先暂停、再返航"，
@@ -150,6 +153,10 @@ void IndooruavStateMachine::Handle_Paused(Event event)
 {
     switch (event) {
         case Event::ResumeCommand:
+            if (paused_from_return_) {
+                std::cout << "[Reject] ResumeCommand: 返航暂停后请使用返航继续\n";
+                break;
+            }
             // 继续：tracker 从暂停时保留的 current_index_ 接着飞
             // A rejected/pending tracker request must remain Paused and must
             // not publish Cruise or tell the App that motion resumed.
@@ -185,8 +192,10 @@ void IndooruavStateMachine::Handle_Return(Event event)
             Action_Land();
             break;
         case Event::PauseCommand:
-            // 返航是终止流程，不支持中途暂停（要中断请直接接管/降落）
-            std::cout << "[Reject] PauseCommand in Return: 返航过程中不支持暂停\n";
+            if (Action_Paused()) {
+                paused_from_return_ = true;
+                TransitionTo(State::Paused);
+            }
             break;
         case Event::ReturnCommand:
             std::cout << "[Ignore] ReturnCommand in Return: 已经在返航中\n";

@@ -65,6 +65,7 @@ public:
 
 private:
     State state_;
+    bool paused_from_return_ = false;
     std::function<void(State)> on_transition_;
     void TransitionTo(State next);
     ActionRequester action_request_;

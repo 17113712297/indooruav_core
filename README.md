@@ -17,13 +17,13 @@
 
 ## 巡航子阶段观测
 
-Core 订阅 `/indooruav_controller/waypoint_tracker/cruise_stage`（`indooruav_msgs/CruiseStage`），将当前任务的有效报告发布到锁存话题 `/indooruav_core/state_machine/cruise_stage`（`std_msgs/String`）。值为 `ASCENT`、`ROOF_CRUISE`、`DESCENT` 或 `NONE`。原外层状态话题继续使用 `Cruise`。子阶段以 Tracker 的到点结果为准。
+Core 订阅 `/indooruav_controller/waypoint_tracker/cruise_stage`（`indooruav_msgs/CruiseStage`），将当前任务的有效报告发布到锁存话题 `/indooruav_core/state_machine/cruise_stage`（`std_msgs/String`）。值为 `ASCENT`、`ROOF_CRUISE`、`DESCENT` 或 `NONE`。外层状态在正向跟踪时为 `Cruise`，在返航跟踪时为 `Return`。子阶段以 Tracker 的到点结果为准。
 
-报告必须匹配本次任务 ID，时间戳须处于当前这次 Cruise 进入时间之后，且未超过 2 秒有效期。报告超时、退出 Cruise、暂停、返航和任务结束时，观测值变为 `NONE`。暂停恢复和数据采集完成后，等待新鲜报告恢复显示。缺少合格边界标记的旧航线会保持 `NONE`。
+报告必须匹配当前任务，生成于本次 `Cruise` 或 `Return` 启动之后，且未超过 2 秒有效期。报告超时、暂停或退出跟踪时，观测值变为 `NONE`。恢复跟踪后等待新的阶段报告。缺少合格分界标记的旧航线保持 `NONE`。
 
 Core 在 `Await` 接受起飞命令时生成任务 UUID，然后进入原有自检流程。三段避障模式由 Avoidance 的启动配置管理。
 
-巡航启动、继续和数据采集临时停用沿用 Empty 服务，连接头携带任务 ID 和全关掩码 `000`。暂停和数据采集保留同一任务 ID，回到 `Await` 或进入正式降落时清除。自动暂停请求携带任务 ID，Core 收到 Tracker 的暂停确认后才发布 `Paused`。人工继续和返航使用现有接口。
+巡航启动、继续和数据采集临时停用沿用 Empty 服务，连接头携带任务 ID 和全关掩码 `000`。暂停和数据采集保留同一任务 ID，回到 `Await` 或进入正式降落时清除。自动暂停请求携带任务 ID 和飞行方向。Core 收到 Tracker 的暂停确认后发布 `Paused` 并保存方向。正向暂停可继续或返航。返航暂停通过「返航」恢复原目标，收到「继续」保持悬停。
 
 子阶段更新仅发布观测状态。现有录像在 TakeoffComplete 请求开始，在 CruiseComplete 或 ReturnComplete 请求停止后进入正式降落。DataCollectionStart 与 DataCollectionComplete 保留其独立录像动作，因此全任务录像是否连续仍取决于这些业务事件和设备执行结果。
 
