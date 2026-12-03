@@ -87,6 +87,13 @@ void EventResponder::InitializeServers() {
     forward_health_timer_ = nh_.createSteadyTimer(ros::WallDuration(.05),
         &EventResponder::MonitorForwardHealth, this);
 
+    detour_health_sub_ = nh_.subscribe("/indooruav/avoidance/detour/status",
+                                      5, &EventResponder::OnDetourHealth, this);
+    detour_tracker_sub_ = nh_.subscribe("/indooruav/avoidance/detour/tracker_status",
+                                       5, &EventResponder::OnDetourTrackerStatus, this);
+    detour_health_timer_ = nh_.createSteadyTimer(ros::WallDuration(.05),
+        &EventResponder::MonitorDetourHealth, this);
+
     event_takeoff_command_server_ =
         nh_.advertiseService(event_takeoff_command_service_name_,
                              &EventResponder::HandleTakeoffCommand,
@@ -301,10 +308,16 @@ void EventResponder::BeginCruiseTask() {
 
 void EventResponder::OnStateTransition(State state) {
     forward_monitor_stage_.clear();
+    detour_monitor_stage_.clear();
     if (IsTracking(state)) {
         // Stage reports must be produced after this direction starts or resumes.
         cruise_entered_at_ = ros::Time::now();
         last_stage_stamp_ = ros::Time();
+        if (state == State::Return && !detour_recovery_stage_.empty()) {
+            // A retreat intentionally reports NONE until it rejoins the route.
+            // Supervise its own evidence rather than requiring an ordinary stage.
+            ArmDetourMonitor(detour_recovery_stage_, cruise_entered_at_, true);
+        }
         return;
     }
     PublishCruiseStage("NONE");
@@ -338,6 +351,7 @@ void EventResponder::OnCruiseStage(const indooruav_msgs::CruiseStage::ConstPtr& 
     stage_deadline_ = ros::SteadyTime::now() + remaining;
     PublishCruiseStage(stage);
     ObserveForwardStage(*report);
+    ObserveDetourStage(*report);
 }
 
 void EventResponder::ExpireCruiseStage(const ros::SteadyTimerEvent&) {
@@ -366,15 +380,22 @@ void EventResponder::PublishCruiseStage(const std::string& stage) {
 void EventResponder::LoadForwardFaultMonitor() {
     forward_monitor_stage_.clear();
     forward_hover_stages_.fill(false);
+    forward_detour_stages_.fill(false);
+    detour_monitor_stage_.clear();
+    detour_recovery_stage_.clear();
+    detour_tracker_stamp_ = ros::Time();
     nh_.param("/indooruav_waypoint/waypoint_tracker/forward_fault_monitor_enabled",
               forward_fault_monitor_enabled_, false);
     if (!forward_fault_monitor_enabled_) return;
+    bool detour_enabled = false;
+    nh_.param("/indooruav_waypoint/waypoint_tracker/forward_detour_enabled", detour_enabled, false);
     const std::string prefix = "/forward_obstacle_pause/";
     const std::array<std::string, 3> stages{{"climb", "roof_cruise", "descend"}};
     for (std::size_t i = 0; i < stages.size(); ++i) {
         std::string mode;
         nh_.param<std::string>(prefix + "forward_pause_modes/" + stages[i], mode, "off");
         forward_hover_stages_[i] = mode == "hover_only";
+        forward_detour_stages_[i] = detour_enabled && i != 2 && mode == "stage_avoidance";
     }
     nh_.param(prefix + "max_source_age_s", forward_source_timeout_, .5);
     nh_.param(prefix + "heartbeat_timeout_s", forward_heartbeat_timeout_, .75);
@@ -389,7 +410,10 @@ void EventResponder::ObserveForwardStage(const indooruav_msgs::CruiseStage& repo
     const std::array<std::string, 3> stages{{"ASCENT", "ROOF_CRUISE", "DESCENT"}};
     bool hover = false;
     for (std::size_t i = 0; i < stages.size(); ++i) {
-        if (report.stage == stages[i]) hover = forward_hover_stages_[i];
+        if (report.stage == stages[i]) {
+            hover = forward_hover_stages_[i] ||
+                (state_machine_.GetState() == State::Return && forward_detour_stages_[i]);
+        }
     }
     // The hover detector owns the legacy route in either direction.
     // Protected avoidance and temporary routes retain their own fault behavior.
@@ -459,6 +483,132 @@ void EventResponder::MonitorForwardHealth(const ros::SteadyTimerEvent&) {
     if (now < forward_pause_retry_at_) return;
     forward_pause_retry_at_ = now + ros::WallDuration(.2);
     ROS_ERROR_THROTTLE(1.0, "Route hover_only observation unavailable; requesting Core pause.");
+    state_machine_.HandleEvent(Event::PauseCommand);
+    PublishState();
+}
+
+void EventResponder::ArmDetourMonitor(const std::string& stage, const ros::Time& started,
+                                      bool recovery) {
+    detour_monitor_stage_ = stage;
+    detour_stage_started_ = started;
+    detour_return_recovery_ = recovery;
+    detour_status_stamp_ = ros::Time();
+    detour_tracker_stamp_ = ros::Time();
+    detour_failed_ = false;
+    const auto now = ros::SteadyTime::now();
+    detour_pause_retry_at_ = now;
+    detour_observation_deadline_ = now + ros::WallDuration(forward_source_timeout_);
+    detour_heartbeat_deadline_ = now + ros::WallDuration(forward_heartbeat_timeout_);
+}
+
+void EventResponder::ObserveDetourStage(const indooruav_msgs::CruiseStage& report) {
+    if (!forward_fault_monitor_enabled_) return;
+    // NONE is expected while the Tracker is retreating; it must not cancel
+    // detour supervision. A verified normal Return stage ends that recovery.
+    if (report.stage == "NONE") return;
+    if (state_machine_.GetState() == State::Return) {
+        detour_monitor_stage_.clear();
+        detour_recovery_stage_.clear();
+        return;
+    }
+    bool detour = (report.stage == "ASCENT" && forward_detour_stages_[0]) ||
+                  (report.stage == "ROOF_CRUISE" && forward_detour_stages_[1]);
+    if (!detour || report.avoidance_enabled || report.avoidance_mode != "off") {
+        detour_monitor_stage_.clear();
+        detour_recovery_stage_.clear();
+        return;
+    }
+    detour_recovery_stage_ = report.stage;
+    if (detour_monitor_stage_ != report.stage) {
+        ArmDetourMonitor(report.stage, report.header.stamp, false);
+    }
+}
+
+namespace {
+const diagnostic_msgs::DiagnosticStatus* DetourStatus(
+    const ros::MessageEvent<diagnostic_msgs::DiagnosticArray const>& event,
+    const char* publisher, const char* name, std::map<std::string, std::string>& fields) {
+    const auto report = event.getMessage();
+    if (event.getPublisherName() != publisher || !report || report->status.size() != 1) return nullptr;
+    const auto& status = report->status.front();
+    if (status.name != name) return nullptr;
+    for (const auto& value : status.values) {
+        if (!fields.emplace(value.key, value.value).second) return nullptr;
+    }
+    return &status;
+}
+}
+
+void EventResponder::OnDetourHealth(
+    const ros::MessageEvent<diagnostic_msgs::DiagnosticArray const>& event) {
+    const auto state = state_machine_.GetState();
+    if (!IsTracking(state) || detour_monitor_stage_.empty()) return;
+    std::map<std::string, std::string> fields;
+    const auto* status = DetourStatus(event, "/forward_detour", "indooruav_avoidance/detour", fields);
+    if (!status || status->hardware_id != "/forward_detour") return;
+    const auto report = event.getMessage();
+    const auto now = ros::Time::now();
+    const auto stamp = report->header.stamp;
+    if (stamp.isZero() || stamp <= cruise_entered_at_ || stamp < detour_stage_started_ ||
+        stamp <= detour_status_stamp_ || stamp > now ||
+        (now - stamp).toSec() >= forward_heartbeat_timeout_) return;
+    const auto direction = fields.find("direction");
+    if (fields["task_id"] != cruise_task_id_ || fields["stage"] != detour_monitor_stage_ ||
+        fields["return_recovery"] != (detour_return_recovery_ ? "true" : "false") ||
+        (direction != fields.end() && direction->second != RouteDirection(state))) return;
+    detour_status_stamp_ = stamp;
+    const auto steady = ros::SteadyTime::now();
+    detour_heartbeat_deadline_ = steady + ros::WallDuration(
+        forward_heartbeat_timeout_ - (now - stamp).toSec());
+    if (status->level >= diagnostic_msgs::DiagnosticStatus::ERROR || fields["human_pause"] == "true") {
+        detour_failed_ = true;
+        MonitorDetourHealth(ros::SteadyTimerEvent());
+        return;
+    }
+    if (fields["observation_valid"] != "true") return;
+    const auto& text = fields["source_stamp_ns"];
+    if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) return;
+    try {
+        ros::Time source;
+        source.fromNSec(std::stoull(text));
+        if (source < detour_stage_started_ || source > now) return;
+        const double remaining = forward_source_timeout_ - (now - source).toSec();
+        if (remaining > 0) detour_observation_deadline_ = steady + ros::WallDuration(remaining);
+    } catch (const std::exception&) {
+        // Bad source metadata cannot extend the last real observation's life.
+    }
+}
+
+void EventResponder::OnDetourTrackerStatus(
+    const ros::MessageEvent<diagnostic_msgs::DiagnosticArray const>& event) {
+    const auto state = state_machine_.GetState();
+    if (!IsTracking(state) || detour_monitor_stage_.empty()) return;
+    std::map<std::string, std::string> fields;
+    const auto* status = DetourStatus(event, "/waypoint_tracker_node",
+                                     "indooruav_avoidance/detour_tracker", fields);
+    if (!status) return;
+    const auto stamp = event.getMessage()->header.stamp;
+    const auto now = ros::Time::now();
+    if (stamp.isZero() || stamp <= cruise_entered_at_ || stamp < detour_stage_started_ ||
+        stamp <= detour_tracker_stamp_ || stamp > now ||
+        (now - stamp).toSec() >= forward_heartbeat_timeout_ ||
+        fields["task_id"] != cruise_task_id_ || fields["stage"] != detour_monitor_stage_ ||
+        fields["return_recovery"] != (detour_return_recovery_ ? "true" : "false") ||
+        fields["human_pause"] != "true") return;
+    const auto direction = fields.find("direction");
+    if (direction != fields.end() && direction->second != RouteDirection(state)) return;
+    detour_tracker_stamp_ = stamp;
+    detour_failed_ = true;
+    MonitorDetourHealth(ros::SteadyTimerEvent());
+}
+
+void EventResponder::MonitorDetourHealth(const ros::SteadyTimerEvent&) {
+    if (!IsTracking(state_machine_.GetState()) || detour_monitor_stage_.empty()) return;
+    const auto now = ros::SteadyTime::now();
+    if (!detour_failed_ && now < detour_observation_deadline_ && now < detour_heartbeat_deadline_) return;
+    if (now < detour_pause_retry_at_) return;
+    detour_pause_retry_at_ = now + ros::WallDuration(.2);
+    ROS_ERROR_THROTTLE(1.0, "Detour observation unavailable or terminal hold; requesting Core pause.");
     state_machine_.HandleEvent(Event::PauseCommand);
     PublishState();
 }

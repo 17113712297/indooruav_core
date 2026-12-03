@@ -29,6 +29,12 @@ private:
     void OnForwardHealth(const diagnostic_msgs::DiagnosticArray::ConstPtr& report);
     void MonitorForwardHealth(const ros::SteadyTimerEvent&);
     void ObserveForwardStage(const indooruav_msgs::CruiseStage& report);
+    void ObserveDetourStage(const indooruav_msgs::CruiseStage& report);
+    void ArmDetourMonitor(const std::string& stage, const ros::Time& started, bool recovery);
+    void OnDetourHealth(const ros::MessageEvent<diagnostic_msgs::DiagnosticArray const>& event);
+    void OnDetourTrackerStatus(const ros::MessageEvent<diagnostic_msgs::DiagnosticArray const>& event);
+    void MonitorDetourHealth(const ros::SteadyTimerEvent&);
+
     
     bool HandleTakeoffCommand(std_srvs::Empty::Request& request, std_srvs::Empty::Response& response);
     bool HandleCheckPassed(std_srvs::Empty::Request& request, std_srvs::Empty::Response& response);
@@ -78,12 +84,20 @@ private:
     // Fixed at task creation from this Tracker launch; never changes mid-flight.
     bool forward_fault_monitor_enabled_ = false;
     std::array<bool, 3> forward_hover_stages_{{false, false, false}};
+    std::array<bool, 3> forward_detour_stages_{{false, false, false}};
     double forward_source_timeout_ = .5, forward_heartbeat_timeout_ = .75;
     std::string forward_monitor_stage_;
     ros::Time forward_stage_started_, forward_status_stamp_;
     ros::SteadyTime forward_observation_deadline_, forward_heartbeat_deadline_, forward_pause_retry_at_;
     ros::Subscriber forward_health_sub_;
     ros::SteadyTimer forward_health_timer_;
+    // Detours never refresh or weaken the historical hover watchdog.
+    std::string detour_monitor_stage_, detour_recovery_stage_;
+    bool detour_return_recovery_ = false, detour_failed_ = false;
+    ros::Time detour_stage_started_, detour_status_stamp_, detour_tracker_stamp_;
+    ros::SteadyTime detour_observation_deadline_, detour_heartbeat_deadline_, detour_pause_retry_at_;
+    ros::Subscriber detour_health_sub_, detour_tracker_sub_;
+    ros::SteadyTimer detour_health_timer_;
     ros::ServiceServer event_takeoff_command_server_;
     ros::ServiceServer event_check_passed_server_;
     ros::ServiceServer event_takeoff_complete_server_;
