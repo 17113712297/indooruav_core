@@ -95,6 +95,9 @@ private:
     std::string detour_monitor_stage_, detour_recovery_stage_;
     bool detour_return_recovery_ = false, detour_failed_ = false;
     ros::Time detour_stage_started_, detour_status_stamp_, detour_tracker_stamp_;
+    bool detour_seen_valid_ = false;
+    std::string detour_seen_source_ns_;
+    std::string detour_seen_message_;
     ros::SteadyTime detour_observation_deadline_, detour_heartbeat_deadline_, detour_pause_retry_at_;
     ros::Subscriber detour_health_sub_, detour_tracker_sub_;
     ros::SteadyTimer detour_health_timer_;

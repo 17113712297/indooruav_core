@@ -545,18 +545,42 @@ void EventResponder::OnDetourHealth(
     if (!IsTracking(state) || detour_monitor_stage_.empty()) return;
     std::map<std::string, std::string> fields;
     const auto* status = DetourStatus(event, "/forward_detour", "indooruav_avoidance/detour", fields);
-    if (!status || status->hardware_id != "/forward_detour") return;
+    if (!status) {
+        ROS_WARN_STREAM_THROTTLE(1.0, "Detour status rejected: name/namespace mismatch (need indooruav_avoidance/detour @" <<
+            "/forward_detour); stage=" << detour_monitor_stage_);
+        return;
+    }
+    if (status->hardware_id != "/forward_detour") {
+        ROS_WARN_STREAM_THROTTLE(1.0, "Detour status rejected: hardware_id=" << status->hardware_id);
+        return;
+    }
     const auto report = event.getMessage();
     const auto now = ros::Time::now();
     const auto stamp = report->header.stamp;
     if (stamp.isZero() || stamp <= cruise_entered_at_ || stamp < detour_stage_started_ ||
         stamp <= detour_status_stamp_ || stamp > now ||
-        (now - stamp).toSec() >= forward_heartbeat_timeout_) return;
+        (now - stamp).toSec() >= forward_heartbeat_timeout_) {
+        ROS_WARN_STREAM_THROTTLE(1.0, "Detour status rejected: stamp gate stamp=" << stamp
+            << " cruise_entered=" << cruise_entered_at_ << " stage_started=" << detour_stage_started_
+            << " prev=" << detour_status_stamp_ << " now=" << now
+            << " age=" << (now - stamp).toSec() << " hb_timeout=" << forward_heartbeat_timeout_);
+        return;
+    }
     const auto direction = fields.find("direction");
     if (fields["task_id"] != cruise_task_id_ || fields["stage"] != detour_monitor_stage_ ||
         fields["return_recovery"] != (detour_return_recovery_ ? "true" : "false") ||
-        (direction != fields.end() && direction->second != RouteDirection(state))) return;
+        (direction != fields.end() && direction->second != RouteDirection(state))) {
+        ROS_WARN_STREAM_THROTTLE(1.0, "Detour status rejected: field gate task_id=" << fields["task_id"]
+            << " expect=" << cruise_task_id_ << " stage=" << fields["stage"]
+            << " monitor_stage=" << detour_monitor_stage_
+            << " recovery=" << fields["return_recovery"] << " expect=" << (detour_return_recovery_ ? "true" : "false")
+            << " direction=" << fields["direction"]);
+        return;
+    }
     detour_status_stamp_ = stamp;
+    detour_seen_valid_ = fields["observation_valid"] == "true";
+    detour_seen_source_ns_ = fields["source_stamp_ns"];
+    detour_seen_message_ = status->message;
     const auto steady = ros::SteadyTime::now();
     detour_heartbeat_deadline_ = steady + ros::WallDuration(
         forward_heartbeat_timeout_ - (now - stamp).toSec());
@@ -605,10 +629,22 @@ void EventResponder::OnDetourTrackerStatus(
 void EventResponder::MonitorDetourHealth(const ros::SteadyTimerEvent&) {
     if (!IsTracking(state_machine_.GetState()) || detour_monitor_stage_.empty()) return;
     const auto now = ros::SteadyTime::now();
-    if (!detour_failed_ && now < detour_observation_deadline_ && now < detour_heartbeat_deadline_) return;
+    const bool obs_expired = now >= detour_observation_deadline_;
+    const bool hb_expired = now >= detour_heartbeat_deadline_;
+    if (!detour_failed_ && !obs_expired && !hb_expired) return;
     if (now < detour_pause_retry_at_) return;
     detour_pause_retry_at_ = now + ros::WallDuration(.2);
-    ROS_ERROR_THROTTLE(1.0, "Detour observation unavailable or terminal hold; requesting Core pause.");
+    ROS_ERROR_STREAM_THROTTLE(1.0, "Detour pause: failed=" << detour_failed_
+        << " obs_expired=" << obs_expired << " hb_expired=" << hb_expired
+        << " obs_margin=" << (detour_observation_deadline_ - now).toSec()
+        << " hb_margin=" << (detour_heartbeat_deadline_ - now).toSec()
+        << " stage=" << detour_monitor_stage_
+        << " last_status_stamp=" << detour_status_stamp_
+        << " stage_started=" << detour_stage_started_
+        << " last_obs_valid=" << detour_seen_valid_
+        << " last_source_ns=" << detour_seen_source_ns_
+        << " last_status_msg=" << detour_seen_message_
+        << " src_timeout=" << forward_source_timeout_ << " hb_timeout=" << forward_heartbeat_timeout_);
     state_machine_.HandleEvent(Event::PauseCommand);
     PublishState();
 }
