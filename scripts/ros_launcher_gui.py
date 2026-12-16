@@ -62,6 +62,10 @@ COMMANDS = {
         {"label": "启动HTTP服务", "cmd": ["roslaunch", "indooruav_http", "bringup_indooruav_http.launch"]},
         {"label": "启动降落", "cmd": ["roslaunch", "indooruav_mission", "bringup_mission.launch"]},
         {"label": "启动模式管理", "cmd": ["bash", os.path.join(SHELL_DIR, "bringup_mode_manager.sh")]},
+        {"label": "启动避障",   "cmd": ["bash", os.path.join(SHELL_DIR, "bringup_avoidance.sh")]},
+    ],
+    "Visualization": [
+        {"label": "避障RViz可视化", "cmd": ["rviz", "-d", os.path.expanduser("~/Downloads/metro_avoidance.rviz")]},
     ],
 }
 
@@ -761,6 +765,58 @@ class RosLauncher:
             "indooruav_controller/waypoint_recorder/clear", "清除航点",
             self.wp_clear_btn, check_file=False)
 
+    def _wp_record_transition(self, transition, transition_value, action_name, btn):
+        """Call record_transition, then persist via save so the YAML actually changes."""
+        try:
+            env = self._get_env()
+            srv = "indooruav_controller/waypoint_recorder/record_transition"
+            result = subprocess.run(
+                ["rosservice", "call", srv,
+                 f"{{transition: {transition_value}, has_pitch: false, pitch: 0.0}}"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            out = (result.stdout + result.stderr).strip()
+        except Exception as e:
+            self._log(f"[ERR] {action_name} 失败: {e}", label="System")
+            self._flash_btn(btn, success=False)
+            return
+
+        if "success: True" not in out and "success: true" not in out:
+            self._log(f"[REC] {action_name} 失败: {out}", label="System")
+            self._flash_btn(btn, success=False)
+            return
+
+        # 记录只进内存，必须 save 才落盘（与 mode_manager 的落盘约定一致）
+        try:
+            env = self._get_env()
+            save = subprocess.run(
+                ["rosservice", "call",
+                 "indooruav_controller/waypoint_recorder/save", "{}"],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            save_out = (save.stdout + save.stderr).strip()
+        except Exception as e:
+            self._log(f"[ERR] {action_name} 落盘失败: {e}", label="System")
+            self._flash_btn(btn, success=False)
+            return
+
+        if "success: True" in save_out or "success: true" in save_out:
+            self._log(f"[REC] {action_name} 成功并已保存: {transition}", label="System")
+            self._flash_btn(btn, success=True)
+        else:
+            self._log(f"[REC] {action_name} 已记录但保存失败: {save_out}", label="System")
+            self._flash_btn(btn, success=False)
+
+    def _wp_record_roof_start(self):
+        """Record current position as the roof-cruise entry boundary."""
+        self._wp_record_transition("enter_roof_cruise", 1, "记录车顶起点",
+                                   self.wp_roof_start_btn)
+
+    def _wp_record_roof_end(self):
+        """Record current position as the roof-cruise exit boundary."""
+        self._wp_record_transition("exit_roof_cruise", 2, "记录车顶终点",
+                                   self.wp_roof_end_btn)
+
     def _apply_rec_filename(self):
         """Set recorder save filename by modifying config.yaml directly."""
         filename = self.wp_rec_name_entry.get().strip()
@@ -961,6 +1017,77 @@ class RosLauncher:
             self._log(f"[ERR] 设置 Pitch 失败: {e}", label="System")
 
     # ------------------------------------------------------------------
+    # Avoidance modes (spatial_observation.yaml → forward_pause_modes)
+    # ------------------------------------------------------------------
+
+    AVOIDANCE_YAML = os.path.join(WORKSPACE, "src", "indooruav_avoidance",
+                                  "config", "spatial_observation.yaml")
+    AVOIDANCE_STAGES = ("climb", "roof_cruise", "descend")
+    AVOIDANCE_MODES = ("off", "hover_only", "stage_avoidance")
+
+    def _load_avoidance_modes(self):
+        """Read forward_pause_modes from the avoidance config into the combos."""
+        try:
+            with open(self.AVOIDANCE_YAML, "r") as f:
+                content = f.read()
+            # 只解析 forward_pause_modes 块里的三行，保持与 mode_manager 一致
+            block = re.search(r'^forward_pause_modes:\s*$(.*?)(?=^\S|\Z)',
+                              content, re.DOTALL | re.MULTILINE)
+            found = {}
+            if block:
+                for line in block.group(1).splitlines():
+                    m = re.match(r'\s+(\w+):\s*"?([\w]+)"?', line)
+                    if m and m.group(1) in self.AVOIDANCE_STAGES:
+                        found[m.group(1)] = m.group(2)
+            for stage in self.AVOIDANCE_STAGES:
+                mode = found.get(stage, "off")
+                if mode not in self.AVOIDANCE_MODES:
+                    mode = "off"
+                self.avoidance_combos[stage].set(mode)
+            self._log("[AVOID] 已读取避障模式: " +
+                      ", ".join(f"{s}={self.avoidance_combos[s].get()}"
+                                for s in self.AVOIDANCE_STAGES), label="System")
+        except Exception as e:
+            self._log(f"[ERR] 读取避障模式失败: {e}", label="System")
+
+    def _apply_avoidance_modes(self):
+        """Write the three combos into forward_pause_modes, mirroring mode_manager's check."""
+        modes = {stage: self.avoidance_combos[stage].get()
+                 for stage in self.AVOIDANCE_STAGES}
+        if modes["descend"] == "stage_avoidance":
+            self._log("[WARN] 下降阶段不支持 stage_avoidance，请选 off 或 hover_only",
+                      label="System")
+            return
+        try:
+            with open(self.AVOIDANCE_YAML, "r") as f:
+                content = f.read()
+            block = re.search(r'^forward_pause_modes:\s*$(.*?)(?=^\S|\Z)',
+                              content, re.DOTALL | re.MULTILINE)
+            if not block:
+                # 配置里没有该块时追加；与 mode_manager 的补写逻辑一致
+                newline = "\r\n" if "\r\n" in content else "\n"
+                entries = ["forward_pause_modes:"]
+                entries.extend(f'  {stage}: "{modes[stage]}"' for stage in self.AVOIDANCE_STAGES)
+                separator = '' if not content or content.endswith(('\n', '\r')) else newline
+                new_content = content + separator + newline.join(entries) + newline
+            else:
+                body = block.group(1)
+                for stage in self.AVOIDANCE_STAGES:
+                    body = re.sub(
+                        r'(^\s+' + stage + r':\s*)"?[\w]+"?',
+                        r'\g<1>"{}"'.format(modes[stage]),
+                        body, count=1, flags=re.MULTILINE)
+                new_content = (content[:block.start(1)] + body + content[block.end(1):])
+            with open(self.AVOIDANCE_YAML, "w") as f:
+                f.write(new_content)
+            self._log("[AVOID] 已保存避障模式: " +
+                      ", ".join(f"{s}={modes[s]}" for s in self.AVOIDANCE_STAGES),
+                      label="System")
+            self._log("[AVOID] 请重启航线追踪节点使配置生效", label="System")
+        except Exception as e:
+            self._log(f"[ERR] 保存避障模式失败: {e}", label="System")
+
+    # ------------------------------------------------------------------
     # State display
     # ------------------------------------------------------------------
 
@@ -1147,8 +1274,8 @@ class RosLauncher:
         self._build_button_row(btn_row1, row1_categories, F)
         row += 1
 
-        # 第二行: Waypoint, Test Tools
-        row2_categories = ["Waypoint", "Test Tools"]
+        # 第二行: Waypoint, Test Tools, Visualization
+        row2_categories = ["Waypoint", "Test Tools", "Visualization"]
         btn_row2 = ttk.Frame(main)
         btn_row2.grid(row=row, column=0, sticky="ew", pady=3)
         self._build_button_row(btn_row2, row2_categories, F)
@@ -1234,6 +1361,16 @@ class RosLauncher:
                    command=self._wp_save)
         self.wp_save_btn.pack(side="left", padx=2)
 
+        # 车顶巡检分界点（写入 transition: enter_roof_cruise / exit_roof_cruise）
+        wp_roof_btns = ttk.Frame(left_panel)
+        wp_roof_btns.pack(fill="x", pady=3)
+        self.wp_roof_start_btn = ttk.Button(wp_roof_btns, text="车顶起点", width=8,
+                   command=self._wp_record_roof_start)
+        self.wp_roof_start_btn.pack(side="left", padx=2)
+        self.wp_roof_end_btn = ttk.Button(wp_roof_btns, text="车顶终点", width=8,
+                   command=self._wp_record_roof_end)
+        self.wp_roof_end_btn.pack(side="left", padx=2)
+
         # 自动录制
         self.auto_recording = False
         wp_auto_btns = ttk.Frame(left_panel)
@@ -1318,6 +1455,38 @@ class RosLauncher:
         ttk.Button(gimbal_frame, text="应用", style="Accent.TButton",
                    command=self._apply_gimbal_pitch).pack(side="left")
         ttk.Label(gimbal_frame, text="°", style="Subtle.TLabel", font=(F, 9)).pack(side="left")
+
+        ttk.Separator(left_panel, orient="horizontal").pack(fill="x", pady=10)
+
+        # ── 左侧：避障模式（对应 spatial_observation.yaml forward_pause_modes）──
+        self._section_header(left_panel, "避障模式")
+
+        self.avoidance_combos = {}
+        avoidance_rows = [
+            ("climb", "爬升"),
+            ("roof_cruise", "车顶巡检"),
+            ("descend", "下降"),
+        ]
+        for stage, display in avoidance_rows:
+            row_frame = ttk.Frame(left_panel)
+            row_frame.pack(fill="x", pady=1)
+            ttk.Label(row_frame, text=f"{display}:", style="Subtle.TLabel",
+                      font=(F, 9), width=8).pack(side="left")
+            combo = ttk.Combobox(row_frame, width=14, state="readonly",
+                                 values=("off", "hover_only", "stage_avoidance"))
+            combo.pack(side="left", padx=(4, 0))
+            combo.set("off")
+            self.avoidance_combos[stage] = combo
+
+        avoidance_btns = ttk.Frame(left_panel)
+        avoidance_btns.pack(fill="x", pady=(3, 0))
+        ttk.Button(avoidance_btns, text="读取", width=6,
+                   command=self._load_avoidance_modes).pack(side="left", padx=(0, 2))
+        ttk.Button(avoidance_btns, text="应用", width=6, style="Accent.TButton",
+                   command=self._apply_avoidance_modes).pack(side="left")
+
+        # 启动时读一次当前配置，避免界面值与文件不一致
+        self.root.after(300, self._load_avoidance_modes)
 
         # ── 右侧：状态显示 ────────────────────────────────────────
         self._section_header(right_panel, "状态机")
