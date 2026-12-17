@@ -644,9 +644,9 @@ class RosLauncher:
     WAYPOINT_YAML = os.path.join(WORKSPACE, "src", "indooruav_waypoint", "config", "config.yaml")
 
     def _load_waypoint_list(self):
-        """Scan WAYPOINT_DIR for waypoints*.yaml files and populate the combobox."""
+        """Scan WAYPOINT_DIR for *.yaml files and populate the combobox."""
         try:
-            yaml_files = sorted(glob.glob(os.path.join(self.WAYPOINT_DIR, "waypoints*.yaml")))
+            yaml_files = sorted(glob.glob(os.path.join(self.WAYPOINT_DIR, "*.yaml")))
             names = [os.path.basename(f) for f in yaml_files]
             current = self.wp_combo.get()
             self.wp_combo["values"] = names
