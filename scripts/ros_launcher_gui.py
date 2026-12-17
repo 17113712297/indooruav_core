@@ -64,6 +64,13 @@ COMMANDS = {
         {"label": "启动模式管理", "cmd": ["bash", os.path.join(SHELL_DIR, "bringup_mode_manager.sh")]},
         {"label": "启动避障",   "cmd": ["bash", os.path.join(SHELL_DIR, "bringup_avoidance.sh")]},
     ],
+    "Hover Test": [
+        {"label": "测爬升悬停", "cmd": ["bash", os.path.join(SHELL_DIR, "hover_test.sh"), "climb"]},
+        {"label": "测车顶悬停", "cmd": ["bash", os.path.join(SHELL_DIR, "hover_test.sh"), "roof"]},
+        {"label": "测下降悬停", "cmd": ["bash", os.path.join(SHELL_DIR, "hover_test.sh"), "descend"]},
+        {"label": "关闭悬停测试", "cmd": ["bash", os.path.join(SHELL_DIR, "hover_test.sh"), "off"]},
+        {"label": "假里程计",   "cmd": ["python3", "-u", os.path.join(WORKSPACE, "src", "indooruav_waypoint", "scripts", "fake_route_odometry.py")]},
+    ],
     "Visualization": [
         {"label": "避障RViz可视化", "cmd": ["rviz", "-d", os.path.expanduser("~/Downloads/metro_avoidance.rviz")]},
     ],
@@ -637,9 +644,9 @@ class RosLauncher:
     WAYPOINT_YAML = os.path.join(WORKSPACE, "src", "indooruav_waypoint", "config", "config.yaml")
 
     def _load_waypoint_list(self):
-        """Scan WAYPOINT_DIR for waypoints*.yaml files and populate the combobox."""
+        """Scan WAYPOINT_DIR for *.yaml files and populate the combobox."""
         try:
-            yaml_files = sorted(glob.glob(os.path.join(self.WAYPOINT_DIR, "waypoints*.yaml")))
+            yaml_files = sorted(glob.glob(os.path.join(self.WAYPOINT_DIR, "*.yaml")))
             names = [os.path.basename(f) for f in yaml_files]
             current = self.wp_combo.get()
             self.wp_combo["values"] = names
@@ -1274,8 +1281,8 @@ class RosLauncher:
         self._build_button_row(btn_row1, row1_categories, F)
         row += 1
 
-        # 第二行: Waypoint, Test Tools, Visualization
-        row2_categories = ["Waypoint", "Test Tools", "Visualization"]
+        # 第二行: Waypoint, Test Tools, Visualization, Hover Test
+        row2_categories = ["Waypoint", "Test Tools", "Visualization", "Hover Test"]
         btn_row2 = ttk.Frame(main)
         btn_row2.grid(row=row, column=0, sticky="ew", pady=3)
         self._build_button_row(btn_row2, row2_categories, F)
