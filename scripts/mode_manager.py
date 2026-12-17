@@ -244,9 +244,12 @@ class ModeManager:
         try:
             with open(yaml_path, "r") as f:
                 content = f.read()
-            new_content = re.sub(pattern, replacement, content, count=1)
-            if new_content == content:
+            new_content, count = re.subn(pattern, replacement, content, count=1)
+            if count == 0:
                 return f"no match found for {pattern}"
+            if new_content == content:
+                # 目标值本来就是要写入的值，视为已设置成功
+                return ""
             with open(yaml_path, "w") as f:
                 f.write(new_content)
             rospy.loginfo("[ModeManager] updated %s", yaml_path)
