@@ -399,8 +399,18 @@ void EventResponder::LoadForwardFaultMonitor() {
     }
     nh_.param(prefix + "max_source_age_s", forward_source_timeout_, .5);
     nh_.param(prefix + "heartbeat_timeout_s", forward_heartbeat_timeout_, .75);
+    // 绕行规划包含停稳测量和障碍上方净空确认，允许配置比普通悬停更宽的观察时限；
+    // 未配置时保持原有时限不变，普通悬停监视器不受影响。
+    detour_source_timeout_ = forward_source_timeout_;
+    detour_heartbeat_timeout_ = forward_heartbeat_timeout_;
+    nh_.param(prefix + "detour_monitor_source_timeout_s",
+              detour_source_timeout_, detour_source_timeout_);
+    nh_.param(prefix + "detour_monitor_heartbeat_timeout_s",
+              detour_heartbeat_timeout_, detour_heartbeat_timeout_);
     if (!std::isfinite(forward_source_timeout_) || forward_source_timeout_ <= 0 ||
-        !std::isfinite(forward_heartbeat_timeout_) || forward_heartbeat_timeout_ <= 0) {
+        !std::isfinite(forward_heartbeat_timeout_) || forward_heartbeat_timeout_ <= 0 ||
+        !std::isfinite(detour_source_timeout_) || detour_source_timeout_ <= 0 ||
+        !std::isfinite(detour_heartbeat_timeout_) || detour_heartbeat_timeout_ <= 0) {
         forward_fault_monitor_enabled_ = false; // Invalid config remains a launch/startup failure.
         ROS_ERROR("Forward fault monitor unavailable: invalid detector freshness configuration.");
     }
@@ -497,8 +507,8 @@ void EventResponder::ArmDetourMonitor(const std::string& stage, const ros::Time&
     detour_failed_ = false;
     const auto now = ros::SteadyTime::now();
     detour_pause_retry_at_ = now;
-    detour_observation_deadline_ = now + ros::WallDuration(forward_source_timeout_);
-    detour_heartbeat_deadline_ = now + ros::WallDuration(forward_heartbeat_timeout_);
+    detour_observation_deadline_ = now + ros::WallDuration(detour_source_timeout_);
+    detour_heartbeat_deadline_ = now + ros::WallDuration(detour_heartbeat_timeout_);
 }
 
 void EventResponder::ObserveDetourStage(const indooruav_msgs::CruiseStage& report) {
@@ -559,11 +569,11 @@ void EventResponder::OnDetourHealth(
     const auto stamp = report->header.stamp;
     if (stamp.isZero() || stamp <= cruise_entered_at_ || stamp < detour_stage_started_ ||
         stamp <= detour_status_stamp_ || stamp > now ||
-        (now - stamp).toSec() >= forward_heartbeat_timeout_) {
+        (now - stamp).toSec() >= detour_heartbeat_timeout_) {
         ROS_WARN_STREAM_THROTTLE(1.0, "Detour status rejected: stamp gate stamp=" << stamp
             << " cruise_entered=" << cruise_entered_at_ << " stage_started=" << detour_stage_started_
             << " prev=" << detour_status_stamp_ << " now=" << now
-            << " age=" << (now - stamp).toSec() << " hb_timeout=" << forward_heartbeat_timeout_);
+            << " age=" << (now - stamp).toSec() << " hb_timeout=" << detour_heartbeat_timeout_);
         return;
     }
     const auto direction = fields.find("direction");
@@ -583,7 +593,7 @@ void EventResponder::OnDetourHealth(
     detour_seen_message_ = status->message;
     const auto steady = ros::SteadyTime::now();
     detour_heartbeat_deadline_ = steady + ros::WallDuration(
-        forward_heartbeat_timeout_ - (now - stamp).toSec());
+        detour_heartbeat_timeout_ - (now - stamp).toSec());
     if (status->level >= diagnostic_msgs::DiagnosticStatus::ERROR || fields["human_pause"] == "true") {
         detour_failed_ = true;
         MonitorDetourHealth(ros::SteadyTimerEvent());
@@ -596,7 +606,7 @@ void EventResponder::OnDetourHealth(
         ros::Time source;
         source.fromNSec(std::stoull(text));
         if (source < detour_stage_started_ || source > now) return;
-        const double remaining = forward_source_timeout_ - (now - source).toSec();
+        const double remaining = detour_source_timeout_ - (now - source).toSec();
         if (remaining > 0) detour_observation_deadline_ = steady + ros::WallDuration(remaining);
     } catch (const std::exception&) {
         // Bad source metadata cannot extend the last real observation's life.
@@ -615,7 +625,7 @@ void EventResponder::OnDetourTrackerStatus(
     const auto now = ros::Time::now();
     if (stamp.isZero() || stamp <= cruise_entered_at_ || stamp < detour_stage_started_ ||
         stamp <= detour_tracker_stamp_ || stamp > now ||
-        (now - stamp).toSec() >= forward_heartbeat_timeout_ ||
+        (now - stamp).toSec() >= detour_heartbeat_timeout_ ||
         fields["task_id"] != cruise_task_id_ || fields["stage"] != detour_monitor_stage_ ||
         fields["return_recovery"] != (detour_return_recovery_ ? "true" : "false") ||
         fields["human_pause"] != "true") return;
@@ -644,7 +654,7 @@ void EventResponder::MonitorDetourHealth(const ros::SteadyTimerEvent&) {
         << " last_obs_valid=" << detour_seen_valid_
         << " last_source_ns=" << detour_seen_source_ns_
         << " last_status_msg=" << detour_seen_message_
-        << " src_timeout=" << forward_source_timeout_ << " hb_timeout=" << forward_heartbeat_timeout_);
+        << " src_timeout=" << detour_source_timeout_ << " hb_timeout=" << detour_heartbeat_timeout_);
     state_machine_.HandleEvent(Event::PauseCommand);
     PublishState();
 }

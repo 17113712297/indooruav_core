@@ -86,6 +86,8 @@ private:
     std::array<bool, 3> forward_hover_stages_{{false, false, false}};
     std::array<bool, 3> forward_detour_stages_{{false, false, false}};
     double forward_source_timeout_ = .5, forward_heartbeat_timeout_ = .75;
+    // 绕行监视器专用时限；缺省沿用 forward_source_timeout_/forward_heartbeat_timeout_。
+    double detour_source_timeout_ = .5, detour_heartbeat_timeout_ = .75;
     std::string forward_monitor_stage_;
     ros::Time forward_stage_started_, forward_status_stamp_;
     ros::SteadyTime forward_observation_deadline_, forward_heartbeat_deadline_, forward_pause_retry_at_;
