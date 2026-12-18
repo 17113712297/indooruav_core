@@ -11,7 +11,8 @@ Environment=ROS_MASTER_URI=http://localhost:11311
 
 ExecStart=/bin/bash -c '\
   sleep 15 && \
-  source /home/indooruav/Project/IndoorUavInspection2/catkin_ws/devel/setup.bash && \
+  source /home/indooruav/Project/3D/catkin_ws/devel/setup.bash && \
+  source /home/indooruav/Project/IndoorUavInspection2/catkin_ws/devel/setup.bash --extend && \
   if ! rostopic list &>/dev/null; then \
     echo "--- Starting roscore ..."; \
     roscore & \

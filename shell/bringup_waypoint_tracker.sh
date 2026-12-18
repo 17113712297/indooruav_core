@@ -22,10 +22,26 @@ echo "  waypoint_tracker_node 启动"
 echo "  日志文件: $LOG_FILE"
 echo "=============================================="
 
+# 带避障配置时，避障节点由 bringup_avoidance.sh 独立启动并单独记录到
+# ../log/bringup_avoidance/avoidance_<timestamp>.log；本 launch 不再重复拉起避障节点。
+AVOIDANCE_ENABLED="false"
+for arg in "$@"; do
+    case "$arg" in
+        forward_obstacle_pause_config:=*) [ -n "${arg#*=}" ] && AVOIDANCE_ENABLED="true" ;;
+    esac
+done
+
+if [ "$AVOIDANCE_ENABLED" = "true" ]; then
+    echo "  避障节点后台启动，日志目录: $SCRIPT_DIR/../log/bringup_avoidance"
+    bash "$SCRIPT_DIR/bringup_avoidance.sh" "$@" >/dev/null 2>&1 &
+    printf -v LAUNCH_COMMAND '%q ' roslaunch indooruav_waypoint bringup_waypoint_tracker.launch "$@" launch_avoidance:=false
+else
+    printf -v LAUNCH_COMMAND '%q ' roslaunch indooruav_waypoint bringup_waypoint_tracker.launch "$@"
+fi
+
 # 用 script 创建伪终端，roslaunch 以为连的是真终端，日志完整输出
 # -q  静默，不打印 "Script started/done"
 # -c  执行命令
-printf -v LAUNCH_COMMAND '%q ' roslaunch indooruav_waypoint bringup_waypoint_tracker.launch "$@"
 script -q -e -c "$LAUNCH_COMMAND" "$LOG_FILE"
 launch_status=$?
 
