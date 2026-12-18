@@ -34,6 +34,36 @@ done
 if [ "$AVOIDANCE_ENABLED" = "true" ]; then
     echo "  避障节点后台启动，日志目录: $SCRIPT_DIR/../log/bringup_avoidance"
     bash "$SCRIPT_DIR/bringup_avoidance.sh" "$@" >/dev/null 2>&1 &
+    AVOIDANCE_BG_PID=$!
+    # 绕行开启时，Tracker 在构造阶段一次性读取避障节点的模式与爬升制动预算参数。
+    # 等避障节点注册完成（参数已由 roslaunch 加载）后再启动 Tracker，避免启动顺序
+    # 竞态导致读到默认 off/-1 而使绕行不生效。
+    DETOUR_REQUESTED="false"
+    for arg in "$@"; do
+        case "$arg" in
+            forward_detour_enabled:=true) DETOUR_REQUESTED="true" ;;
+        esac
+    done
+    WAIT_READY="false"
+    for _ in $(seq 1 150); do
+        if ! kill -0 "$AVOIDANCE_BG_PID" 2>/dev/null; then
+            echo "  警告：避障启动进程已退出，跳过等待"
+            break
+        fi
+        NODES="$(rosnode list 2>/dev/null || true)"
+        if printf '%s\n' "$NODES" | grep -qx "/forward_obstacle_pause"; then
+            if [ "$DETOUR_REQUESTED" != "true" ] || printf '%s\n' "$NODES" | grep -qx "/forward_detour"; then
+                WAIT_READY="true"
+                break
+            fi
+        fi
+        sleep 0.1
+    done
+    if [ "$WAIT_READY" = "true" ]; then
+        echo "  避障节点已就绪，继续启动 Tracker"
+    else
+        echo "  警告：等待避障节点就绪超时（15s），按当前参数启动 Tracker"
+    fi
     printf -v LAUNCH_COMMAND '%q ' roslaunch indooruav_waypoint bringup_waypoint_tracker.launch "$@" launch_avoidance:=false
 else
     printf -v LAUNCH_COMMAND '%q ' roslaunch indooruav_waypoint bringup_waypoint_tracker.launch "$@"
