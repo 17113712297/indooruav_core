@@ -27,6 +27,7 @@ from pathlib import Path
 from stat import S_IMODE
 
 import rospy
+import cruise_speed_config
 from indooruav_msgs.srv import ModeCommand, ModeCommandResponse
 
 # ============================================================
@@ -242,6 +243,15 @@ class ModeManager:
     def _modify_yaml(self, yaml_path, pattern, replacement):
         """Edit a YAML file's first matching line."""
         try:
+            if yaml_path == WAYPOINT_YAML:
+                # Share the lock/atomic replace with speed edits; route changes must not overwrite them.
+                def change(text):
+                    updated, count = re.subn(pattern, replacement, text, count=1)
+                    if count != 1:
+                        raise ValueError(f"no match found for {pattern}")
+                    return updated
+                cruise_speed_config.edit_text(Path(WAYPOINT_YAML), change)
+                return ""
             with open(yaml_path, "r") as f:
                 content = f.read()
             new_content, count = re.subn(pattern, replacement, content, count=1)
@@ -733,6 +743,7 @@ class ModeManager:
             "cruise_select_wp": self._handle_cruise_select_wp,
             "cruise_start": self._handle_cruise_start,
             "avoidance_modes": self._handle_avoidance_modes,
+            "cruise_speed_config": lambda payload: cruise_speed_config.handle(Path(WAYPOINT_YAML), payload),
             # 设置模式
             "settings_update": self._handle_settings_update,
             "settings_get": self._handle_settings_get,

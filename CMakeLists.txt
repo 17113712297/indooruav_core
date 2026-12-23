@@ -173,6 +173,10 @@ target_link_libraries(test_state_machine
 
 ## Mark executable scripts (Python etc.) for installation
 ## in contrast to setup.py, you can choose the destination
+# Imported alongside mode_manager.py in source, devel and install workspaces.
+configure_file(scripts/cruise_speed_config.py
+  ${CATKIN_DEVEL_PREFIX}/${CATKIN_PACKAGE_BIN_DESTINATION}/cruise_speed_config.py COPYONLY)
+install(FILES scripts/cruise_speed_config.py DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION})
 catkin_install_python(PROGRAMS
   scripts/ros_launcher_gui.py
   scripts/mode_manager.py
