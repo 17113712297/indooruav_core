@@ -25,6 +25,12 @@ import time
 import traceback
 from pathlib import Path
 from stat import S_IMODE
+import sys
+
+# devel/lib/indooruav_core/mode_manager.py 是 catkin 生成的转发脚本，运行时的
+# sys.path[0] 是 devel 目录而不是本脚本所在目录；显式加入脚本目录，
+# 确保同目录下的 cruise_speed_config.py 在源码/安装空间中都能被导入。
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 import rospy
 import cruise_speed_config
