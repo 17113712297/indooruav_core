@@ -101,12 +101,100 @@ def _replace_avoidance_modes(contents, modes, yaml):
     return contents
 
 
+class LidarRecorder:
+    def __init__(self, directory):
+        self.directory = directory
+        self.lock = threading.Lock()
+        self.proc = None
+        self.state = "idle"
+        self.name = ""
+
+    def output_path(self, name):
+        name = name.strip()
+        if not name:
+            name = time.strftime("%Y%m%d_%H%M%S")
+        if name.lower().endswith(".bag"):
+            name = name[:-4].strip()
+        if (not re.fullmatch(r"[\w-][\w .-]*", name) or len(name.encode()) > 120):
+            raise ValueError("文件名须以字母、数字、中文、下划线或短横线开头，最多120字节")
+        path = self.directory / (name + ".bag")
+        index = 1
+        while os.path.lexists(path) or os.path.lexists(str(path) + ".active"):
+            path = self.directory / f"{name}_{index}.bag"
+            index += 1
+        return path
+
+    def refresh(self):
+        if self.proc is None:
+            return
+        path = self.directory / self.name
+        code = self.proc.poll()
+        if code is None:
+            if self.state == "starting" and Path(str(path) + ".active").is_file():
+                self.state = "recording"
+            return
+        self.proc = None
+        if (self.state == "stopping" and code == 0 and path.is_file()
+                and path.stat().st_size > 0 and not Path(str(path) + ".active").exists()):
+            self.state = "saved"
+        else:
+            rospy.logerr("rosbag exited: code=%s path=%s", code, path)
+            self.state = "error"
+
+    def stop(self):
+        if self.proc is not None and self.state != "stopping":
+            self.proc.send_signal(signal.SIGINT)
+            self.state = "stopping"
+
+    def shutdown(self):
+        with self.lock:
+            self.stop()
+            if self.proc is not None:
+                try:
+                    self.proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    rospy.logwarn("rosbag still flushing: %s", self.name)
+
+    def handle(self, payload):
+        request, _, action = payload.partition("|")
+        if not re.fullmatch(r"[0-9]{1,19}", request):
+            return False, "invalid request id"
+        with self.lock:
+            try:
+                self.refresh()
+                if action.startswith("start|"):
+                    if self.proc is None:
+                        import roslib.packages
+                        path = self.output_path(action[6:])
+                        self.directory.mkdir(parents=True, exist_ok=True)
+                        # 直接启动 rosbag record 使用的可执行文件，避免中间进程掩盖退出码。
+                        record = roslib.packages.find_node("rosbag", "record")[0]
+                        self.proc = subprocess.Popen(
+                            [record, "-O", str(path), "/livox/lidar", "/livox/imu"],
+                            start_new_session=True)
+                        self.name = path.name
+                        self.state = "starting"
+                elif action == "stop":
+                    self.stop()
+                elif action != "status":
+                    raise ValueError("未知录制指令")
+                return self.state != "error", f"bag={request}|{self.state}|{self.name}"
+            except ValueError as exc:
+                return False, f"bag={request}|error|{exc}"
+            except Exception:
+                rospy.logerr("rosbag command failed: %s", traceback.format_exc())
+                return False, f"bag={request}|error|请检查机载录制进程和保存目录"
+
+
 class ModeManager:
     def __init__(self):
         # Track launched processes: {launch_key: Popen}
         self.processes = {}
         self._env_cache = None
         self._avoidance_modes_lock = threading.Lock()
+
+        self.lidar_recorder = LidarRecorder(Path(WORKSPACE) / 'bags')
+        rospy.on_shutdown(self.lidar_recorder.shutdown)
 
         # Service server
         self.service = rospy.Service(
@@ -760,6 +848,7 @@ class ModeManager:
             "cruise_set_map": self._handle_cruise_set_map,
             "cruise_set_wp": self._handle_cruise_set_wp,
             "cruise_select_wp": self._handle_cruise_select_wp,
+            "lidar_record": lambda payload: self.lidar_recorder.handle(payload),
             "cruise_start": self._handle_cruise_start,
             "avoidance_modes": self._handle_avoidance_modes,
             "cruise_speed_config": lambda payload: cruise_speed_config.handle(Path(WAYPOINT_YAML), payload),
