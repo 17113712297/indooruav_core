@@ -402,61 +402,74 @@ class ModeManager:
         return False, "启动采点模式失败"
 
     def _handle_collect_gen_2d(self, payload):
-        """Generate 2D map from PCD (pcd_to_2d.py) using current waypoints file."""
-        script = os.path.join(WORKSPACE, "src", "indooruav_localize", "scripts", "pcd_to_2d.py")
-        try:
-            # 从 config.yaml 读取当前 waypoints 文件路径
-            import yaml
-            with open(WAYPOINT_YAML, "r") as f:
-                cfg = yaml.safe_load(f)
-            rel_path = cfg.get("indooruav_waypoint", {}).get("waypoint_recorder", {}).get(
-                "waypoints_file_path", "waypoints/waypoints.yaml")
-            wp_path = os.path.join(WORKSPACE, "src", "indooruav_waypoint", rel_path)
-            if not os.path.isfile(wp_path):
-                rospy.logwarn("[ModeManager] gen_2d: waypoints file not found: %s", wp_path)
-                return False, f"航点文件不存在: {wp_path}"
-
-            env = self._get_env()
-            proc = subprocess.Popen(
-                ["python3", "-u", script, wp_path],
-                env=env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True)
-            self.processes["collect_pcd2d"] = proc
-            rospy.loginfo("[ModeManager] pcd_to_2d.py started (pid=%d) file=%s",
-                          proc.pid, wp_path)
-            return True, "2D地图生成已启动"
-        except Exception as e:
-            return False, f"启动2D地图生成失败: {e}"
+        return self._generate_collect_file(pixel=False)
 
     def _handle_collect_gen_pixel(self, payload):
-        """Generate pixel coordinates (odometry_to_pixel_offline.py) from current waypoints file."""
-        script = os.path.join(WORKSPACE, "src", "indooruav_localize", "scripts",
-                              "odometry_to_pixel_offline.py")
-        try:
-            # 从 config.yaml 读取当前 waypoints 文件路径
-            import yaml
-            with open(WAYPOINT_YAML, "r") as f:
-                cfg = yaml.safe_load(f)
-            rel_path = cfg.get("indooruav_waypoint", {}).get("waypoint_recorder", {}).get(
-                "waypoints_file_path", "waypoints/waypoints.yaml")
-            wp_path = os.path.join(WORKSPACE, "src", "indooruav_waypoint", rel_path)
-            if not os.path.isfile(wp_path):
-                rospy.logwarn("[ModeManager] pixel: waypoints file not found: %s", wp_path)
-                return False, f"航点文件不存在: {wp_path}"
+        return self._generate_collect_file(pixel=True)
 
-            env = self._get_env()
-            proc = subprocess.Popen(
-                ["python3", "-u", script, wp_path],
-                env=env,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True)
-            self.processes["collect_pixel"] = proc
-            rospy.loginfo("[ModeManager] odometry_to_pixel_offline.py started (pid=%d) file=%s",
-                          proc.pid, wp_path)
-            return True, "像素坐标生成已启动"
+    def _generate_collect_file(self, pixel):
+        import math
+        import yaml
+
+        label = "像素坐标" if pixel else "2D地图"
+        try:
+            cfg = yaml.safe_load(Path(WAYPOINT_YAML).read_text())
+            src = Path(WORKSPACE) / "src"
+            local = src / "indooruav_localize"
+            routes = src / "indooruav_waypoint"
+            wp = routes / cfg["indooruav_waypoint"]["waypoint_recorder"]["waypoints_file_path"]
+            original = wp.read_bytes()
+            data = yaml.safe_load(original)
+            count = sum(point.get("stop") is True for point in data["waypoints"])
+            if not count:
+                raise ValueError("航线没有 stop=true 的航点")
+            if pixel:
+                script = "odometry_to_pixel_offline.py"
+                target = routes / "waypoints_pixel" / (wp.stem + "_pixel.yaml")
+            else:
+                script = "pcd_to_2d.py"
+                target = local / "map2d" / (wp.stem + ".png")
+            target.parent.mkdir(parents=True, exist_ok=True)
+
+            # 在独立目录生成，避免旧文件误报成功，失败时保留原文件。
+            with tempfile.TemporaryDirectory(dir=target.parent) as tmp, \
+                    tempfile.TemporaryDirectory(dir=wp.parent) as inputs:
+                staged = Path(inputs) / wp.name
+                staged.write_bytes(original)
+                staged.chmod(S_IMODE(wp.stat().st_mode))
+                output = Path(tmp) / target.name
+                result = subprocess.run(
+                    ["python3", "-u", str(local / "scripts" / script), str(staged),
+                     "--output", str(output)], env=self._get_env(), timeout=120,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                if result.returncode or not output.is_file():
+                    raise RuntimeError(f"退出码 {result.returncode}，{result.stdout[-1500:]}")
+                if pixel:
+                    rows = output.read_text().splitlines()
+                    if len(rows) != count or not all(
+                            all(math.isfinite(point[k]) for k in ("px", "py"))
+                            for point in map(yaml.safe_load, rows)):
+                        raise ValueError("像素坐标数量或内容无效")
+                else:
+                    from PIL import Image
+                    with Image.open(output, formats=["PNG"]) as image:
+                        image.verify()
+                    data = yaml.safe_load(staged.read_bytes())
+                for axis in ("x", "y"):
+                    scale = data["map2d_scale_" + axis]
+                    origin = data["map2d_origin_px_" + axis]
+                    if not (math.isfinite(scale) and scale > 0 and math.isfinite(origin)):
+                        raise ValueError("2D地图参数无效")
+                if wp.read_bytes() != original:
+                    raise ValueError("生成期间航线已更改，请重试")
+                output.replace(target)
+                if not pixel:
+                    staged.replace(wp)
+            rospy.loginfo("[ModeManager] %s 已保存: %s", label, target)
+            return True, f"{label}已生成"
         except Exception as e:
-            return False, f"启动像素坐标生成失败: {e}"
+            rospy.logerr("[ModeManager] %s生成失败: %s", label, e)
+            return False, f"{label}生成失败: {e}"
 
     def _handle_collect_stop(self, payload):
         """Stop all collect-related processes."""
